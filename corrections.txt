@@ -1,0 +1,23 @@
+Rewired System Design (Visual-Grounded Edge Reasoning)Instead of converting the whole page blindly into text and running a bloated Knowledge Graph, shift PageX to Layout-First Visual Grounding + On-Demand Visual Reasoning.Why this fixes quality & speed: A fast CPU layout detector (PP-DocLayoutV3 or Surya) segments the page in <1 second into typed bounding boxes (equation, diagram, handwritten_text). Only complex blocks go to a specialized 0.9B VLM (GLM-OCR GGUF or PaddleOCR-VL-1.6), while original high-res image crops are stored alongside text in SQLite so the LLM can re-inspect cropped visual evidence during Q&A.   [Page Image] ──► [Fast CPU Layout Detector (<1s)] ──► Typed Bounding Boxes (BBoxes)
+                                                            │
+         ┌──────────────────────────────────────────────────┴──────────────────┐
+         ▼ (Text / Formula Crops)                                              ▼ (Diagram / Chart Crops)
+[GLM-OCR 0.9B GGUF via ModelSlot]                                     [Saved as Raw Crop Blobs]
+         │                                                                     │
+         └──────────────────────────┬──────────────────────────────────────────┘
+                                    ▼
+             [SQLite Unified Store: Chunks + BBoxes + Crop Paths]
+              ├── FTS5 (BM25 Lexical)
+              └── MiniLM-L6 (384-d Dense Vectors)
+                                    │
+                                    ▼ (User Query)
+                   [RRF Hybrid Search (Top-3 Blocks)]
+                                    │
+                       ┌────────────┴────────────┐
+                       ▼ (Text-only block)       ▼ (Diagram / Low-confidence block)
+              [Local LLM (Granite 2B)]   [Visual-Verification Loop: VLM reads Crop + Query]
+                       │                         │
+                       └────────────┬────────────┘
+                                    ▼
+              [Grounded Answer + Exact BBox Visual Highlight]
+What You Delete vs. Keep in Your Repo:Delete / Disable: The Knowledge Graph (KG) builder, multi-pass full-page Qwen3-VL-2B prompts, and complex PyInstaller bundling for now.Keep & Rewire: ModelSlot (critical for swapping GLM-OCR and Granite-3.3-2B inside 8 GB RAM), SQLite + FTS5 + NumPy cosine, and the PyQt6 Reader overlay (use it to highlight the exact bounding box crop that answered the user's question).2. Three Genuine Multimodal AI / Visual Reasoning Research IdeasIf you don't want a benchmarking paper, build one of these 3 algorithmic mechanisms on top of the architecture above. Each is a real, publishable contribution in Multimodal Document AI:
