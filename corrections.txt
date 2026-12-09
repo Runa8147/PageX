@@ -21,3 +21,124 @@ Rewired System Design (Visual-Grounded Edge Reasoning)Instead of converting the 
                                     ▼
               [Grounded Answer + Exact BBox Visual Highlight]
 What You Delete vs. Keep in Your Repo:Delete / Disable: The Knowledge Graph (KG) builder, multi-pass full-page Qwen3-VL-2B prompts, and complex PyInstaller bundling for now.Keep & Rewire: ModelSlot (critical for swapping GLM-OCR and Granite-3.3-2B inside 8 GB RAM), SQLite + FTS5 + NumPy cosine, and the PyQt6 Reader overlay (use it to highlight the exact bounding box crop that answered the user's question).2. Three Genuine Multimodal AI / Visual Reasoning Research IdeasIf you don't want a benchmarking paper, build one of these 3 algorithmic mechanisms on top of the architecture above. Each is a real, publishable contribution in Multimodal Document AI:
+Got it. From now on: **no quizzes, charts, or interactive extras unless you explicitly ask.** I'll keep answers short, practical, and focused.
+
+Let's keep PageX's core identity:
+
+**An offline, local-first system that lets people search and ask questions across PDFs, images, scanned documents, and handwritten notes.**
+
+The research opportunity isn't simply “add RAG.” It's improving how information is represented, indexed, retrieved, and connected across different document formats.
+
+## **1. Research paper ideas**
+
+These are research directions, not claims that nobody has worked on them. The strongest contribution will come from a specific method and a measurable improvement.
+
+1. **Adaptive Hybrid Retrieval** — Dynamically combine BM25, semantic embeddings, OCR text and visual similarity depending on the query and document type.
+2. **Handwriting-Tolerant Retrieval** — Retrieve relevant handwritten notes even when OCR produces incorrect words, using visual features alongside imperfect text.
+3. **Fine-Grained Evidence Retrieval** — Retrieve the exact paragraph, handwritten region, equation, table or diagram instead of returning an entire page.
+4. **Context-Aware Chunking for Retrieval** — Build chunks that preserve relationships between headings, paragraphs, diagrams and their explanations; test whether this improves retrieval over fixed-size chunks.
+5. **Query Expansion for Offline Document Search** — Generate alternative search expressions locally to find relevant passages even when the user's wording differs from the document.
+6. **Compute-Aware Retrieval** — Select lightweight or expensive retrieval methods depending on query difficulty, document type and available hardware.
+7. **Cross-Modal Retrieval** — Let users search with text for information contained in diagrams, handwritten notes or scanned images, and vice versa.
+8. **Personal Document Search** — Learn a local user's terminology, abbreviations and preferred naming conventions to improve retrieval without sending data to the cloud.
+
+## **2. Research papers worth studying**
+
+These are particularly relevant to PageX:
+
+- **[ColPali — ICLR 2025](https://proceedings.iclr.cc/paper_files/paper/2025/hash/99e9e141aafc314f76b0ca3dd66898b3-Abstract-Conference.html?utm_source=chatgpt.com):** Retrieves documents directly from page images using visual embeddings rather than depending entirely on OCR.&#x20;
+
+  [image](https://www.google.com/s2/favicons?domain=https://proceedings.iclr.cc\&sz=32)
+
+  proceedings.iclr.cc
+
+- **[MMDocIR — EMNLP 2025](https://aclanthology.org/2025.emnlp-main.1576/?utm_source=chatgpt.com):** Evaluates retrieval at both page and individual layout-element level, including figures, tables and equations.&#x20;
+
+  [image](https://www.google.com/s2/favicons?domain=https://aclanthology.org\&sz=32)
+
+  aclanthology.org
+
+- **[Visual Document Retrieval with Late Interaction — SIGIR 2025](https://doi.org/10.1145/3726302.3730285?utm_source=chatgpt.com):** Studies the effectiveness and computational cost of late-interaction visual retrieval.&#x20;
+
+  [image](https://www.google.com/s2/favicons?domain=https://doi.org\&sz=32)
+
+  doi.org
+
+- **[DocMMIR — Findings of EMNLP 2025](https://aclanthology.org/2025.findings-emnlp.705/?utm_source=chatgpt.com):** Explores multimodal retrieval across documents from different domains and formats.&#x20;
+
+  [image](https://www.google.com/s2/favicons?domain=https://aclanthology.org\&sz=32)
+
+  aclanthology.org
+
+- **[LITTA — 2026](https://arxiv.org/abs/2603.26683?utm_source=chatgpt.com):** Improves visual retrieval using query expansion and late-interaction scoring without retraining the retriever.&#x20;
+
+  [image](https://www.google.com/s2/favicons?domain=https://arxiv.org\&sz=32)
+
+  arxiv.org
+
+
+
+**Important:** ColPali-style multi-vector visual retrieval can be computationally expensive. Don't make it a mandatory part of an i3/8GB offline application.
+
+## **3. Improvements to PageX**
+
+I'd improve the existing project in this order:
+
+| Area        | Improvement                                                                                  |
+| ----------- | -------------------------------------------------------------------------------------------- |
+| Indexing    | Maintain separate text, semantic and visual indexes.                                         |
+| Retrieval   | Combine BM25 + embeddings + visual matching with configurable weights.                       |
+| Chunking    | Preserve page, section and spatial relationships.                                            |
+| Handwriting | Keep image regions even when OCR fails; don't discard uncertain text.                        |
+| Ranking     | Add a lightweight reranker after initial candidate retrieval.                                |
+| Search      | Support natural-language, exact keyword and mixed queries.                                   |
+| Answers     | Return source page, highlighted region and original document snippet.                        |
+| Offline     | Cache models and indexes locally; avoid mandatory cloud dependencies.                        |
+| Evaluation  | Create a proper test set with relevant page/region labels and compare each retrieval method. |
+
+## **4. My recommendation**
+
+I'd focus on one research direction:
+
+**Adaptive, Multi-Representation Retrieval for Offline Heterogeneous Documents.**
+
+The central idea:
+
+A single document can have several representations — extracted text, semantic embeddings, visual regions and layout structure. Instead of relying on one retrieval method, PageX intelligently combines them to retrieve the right information.
+
+Your research contribution could be a lightweight adaptive retrieval strategy that improves retrieval quality while controlling memory usage and latency.
+
+Compare:
+
+- BM25 alone
+- Dense retrieval alone
+- Hybrid BM25 + dense retrieval
+- Visual retrieval
+- Your adaptive hybrid method
+
+Measure Recall\@5, Recall\@10, MRR, nDCG, indexing time, query latency and RAM usage.
+
+**One important distinction:** PageX already has hybrid retrieval. Simply combining BM25 and embeddings isn't a research contribution. The paper needs to demonstrate that your adaptive strategy improves retrieval over fixed-weight hybrid retrieval, especially on handwritten and visually complex documents.
+
+I'd keep the existing parser and storage system, improve retrieval, and make the evaluation the centre of the research. That is a much more manageable paper than rebuilding PageX.
+### Project Improvements (Keep It Fast & Simple)
+
+* **Fast-track digital PDFs:** Use a lightweight parser (`PyMuPDF`) to extract text from normal PDFs in milliseconds. Save the slower Vision-Language Model strictly for images, scans, and handwritten notes.
+* **Drop the Knowledge Graph and LaTeX rendering:** Store extracted content as clean, plain Markdown text in SQLite. Indexing becomes 3x faster, less buggy, and much easier for you to explain.
+* **Swap to a lighter vision model:** Replace `Qwen3-VL-2B` with a faster, document-focused model like `GLM-OCR` (GGUF) so scanning a photo takes ~10–15 seconds instead of 90 seconds.
+* **Clickable source citations:** Make the `[Page X]` tags in the chat clickable so clicking a citation immediately opens that exact image or PDF page in your viewer.
+
+---
+
+### Research Paper Ideas (Offline Retrieval & Chat)
+
+1. **Hybrid Local Search Across Mixed File Types**
+* *Focus:* Show how combining exact keyword search (BM25) with meaning-based vector search inside a single SQLite database improves search accuracy across messy handwritten notes, images, and PDFs compared to using vector search alone.
+
+
+2. **Memory-Safe Offline RAG for Low-End Devices**
+* *Focus:* Present your `ModelSlot` design—loading and unloading the vision model, embedder, and chat LLM one at a time—proving that full multimodal search and chat can run smoothly within 8 GB RAM without cloud APIs or crashes.
+
+
+3. **Hallucination Control in Small Offline Chat Models**
+* *Focus:* Evaluate strict retrieval confidence thresholds and source-citation rules that force small local models to answer *only* from your personal files and explicitly refuse when the answer isn't present.
