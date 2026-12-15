@@ -231,7 +231,7 @@ class Config:
 
     @property
     def bench_path(self) -> Path:
-        """``bench.json`` written by ``pagex bench`` (beside this config)."""
+        """``bench.json`` hardware probe output (beside this config)."""
         return self.base / "bench.json"
 
     def read_bench(self) -> dict:
@@ -257,7 +257,7 @@ class Config:
 
 
 def _read_bench(cfg: "Config | None" = None) -> dict:
-    """``bench.json`` written by ``pagex bench`` / tools/probe.py (may not exist)."""
+    """``bench.json`` written by an external hardware probe (may not exist)."""
     return (cfg or CFG).read_bench()
 
 

@@ -17,7 +17,7 @@ MODELS_OK = all(CFG.model_path(k).exists()
                 for k in ("llm_gguf", "vlm_gguf", "vlm_mmproj"))
 
 pytestmark = pytest.mark.skipif(
-    not MODELS_OK, reason="GGUF models not downloaded (tools/download_models.py)")
+    not MODELS_OK, reason="GGUF models not installed")
 
 
 @pytest.fixture(autouse=True)
@@ -59,4 +59,4 @@ def test_tc_unit_03_release_returns_ram():
 def test_tc_unit_03_missing_model_error_is_actionable():
     with pytest.raises(FileNotFoundError) as exc:
         HEAVY.acquire("llm", Path("/nonexistent/model.gguf"), n_ctx=512)
-    assert "download_models" in str(exc.value)
+    assert "not found" in str(exc.value)

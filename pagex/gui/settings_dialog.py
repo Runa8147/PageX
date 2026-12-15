@@ -157,7 +157,7 @@ class SettingsDialog(QDialog):
             holder.setLayout(row)
             form.addRow(label, holder)
             self.model_edits[key] = edit
-        hint = QLabel("Green = found on disk. Use Tools → Download models… for missing weights.")
+        hint = QLabel("Green = found on disk. Place missing GGUF files in the models folder.")
         hint.setWordWrap(True)
         hint.setObjectName("muted")
         form.addRow("", hint)

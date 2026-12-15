@@ -171,8 +171,7 @@ def logs_dir() -> Path:
 def samples_dir(create: bool = False) -> Path:
     """Best location for the sample corpus (read-only copies or generated).
 
-    Order: bundled with the app -> repository checkout -> writable data dir
-    (``pagex demo`` generates the synthetic samples there when missing).
+    Order: bundled with the app -> repository checkout -> writable data dir.
     """
     candidates: list[Path] = []
     home = pagex_home()

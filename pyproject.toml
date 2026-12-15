@@ -6,7 +6,6 @@ build-backend = "setuptools.build_meta"
 name = "pagex"
 version = "1.0.0"
 description = "PageX - local-first visual document intelligence: photo of notes to annotated LaTeX, hybrid search and grounded chat, fully offline."
-readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "PageX Team" }]
@@ -19,7 +18,6 @@ dependencies = [
   "PyQt6>=6.6",
   "python-docx>=1.1",
   "reportlab>=4.1",
-  "huggingface_hub>=0.24",
   "platformdirs>=4.2",
   "psutil>=5.9",
 ]
@@ -33,7 +31,7 @@ dependencies = [
 llm = ["llama-cpp-python>=0.3.5"]
 digital = ["docling>=2.0"]
 full = ["pagex[llm,digital]"]
-dev = ["pytest>=8.2", "pytest-qt>=4.4", "pyinstaller>=6.6"]
+dev = ["pytest>=8.2", "pytest-qt>=4.4"]
 
 [project.scripts]
 pagex = "pagex.cli:main"
@@ -46,9 +44,6 @@ Repository = "https://github.com/Runa8147/PageX"
 
 [tool.setuptools.packages.find]
 include = ["pagex*"]
-
-[tool.setuptools.package-data]
-pagex = ["models_manifest.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

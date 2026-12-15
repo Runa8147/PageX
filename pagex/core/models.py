@@ -159,8 +159,7 @@ class ModelSlot:
             path = Path(path)
             if not path.exists():
                 raise FileNotFoundError(
-                    f"model for slot '{key}' not found: {path} "
-                    f"(run: python tools/download_models.py --only {key})")
+                    f"model for slot '{key}' not found: {path}")
             if self._m is not None and (self._key != key or self._path != path):
                 self.release()
             if self._m is None:
@@ -250,8 +249,7 @@ def embedder() -> object:
             path = CFG.embed_model_path()
             if not path.exists():
                 raise FileNotFoundError(
-                    f"embedder not found: {path} "
-                    "(run: python tools/download_models.py --only embed)")
+                    f"embedder not found: {path}")
             _EMB = Llama(model_path=str(path), embedding=True, n_ctx=512,
                          n_threads=CFG.effective_threads, verbose=False,
                          n_batch=256)

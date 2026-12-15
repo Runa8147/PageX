@@ -9,9 +9,6 @@
     pagex chat
     pagex graph
     pagex convert-notes notes/1.png --out x.tex --formats tex,docx,pdf
-    pagex bench                    # hardware probe -> bench.json
-    pagex models list|download|verify|install-pack
-    pagex demo                     # seed the sample corpus, print queries
     pagex doctor                   # paths / deps / model status (bug reports)
     pagex watch <dir>              # one-shot scan of a watch folder
 
@@ -87,7 +84,6 @@ def cmd_list(args) -> int:
     docs = store.list_documents()
     if not docs:
         print("No documents indexed yet. Try:")
-        print("  pagex demo                      # seed the sample corpus")
         print("  pagex ingest <file.png|file.pdf> --handwritten")
         return 0
     if args.json:
@@ -252,11 +248,6 @@ def _esc(text: str) -> str:
     return (text or "").replace("\\", "/").replace('"', "'")[:60]
 
 
-def cmd_bench(args) -> int:
-    from .probe import main as probe_main
-    return probe_main([] if not args.fast else ["--fast"])
-
-
 def cmd_watch(args) -> int:
     from .core.pipeline import ingest
     from .core.watch import WatchState, scan
@@ -280,11 +271,6 @@ def cmd_watch(args) -> int:
     return 0
 
 
-def cmd_smoke(args) -> int:
-    from .testing.smoke import main as smoke_main
-    return smoke_main([])
-
-
 def cmd_gui(args) -> int:
     from .gui.app import main as gui_main
     argv: list[str] = []
@@ -299,8 +285,6 @@ def cmd_gui(args) -> int:
 
 def cmd_doctor(args) -> int:
     """One screen of environment facts (attach this to bug reports)."""
-    from .core.model_manifest import load_manifest, missing_required, verify
-
     info = dict(paths.describe())
     info.update({
         "config_exists": str(CFG.path.exists()),
@@ -310,177 +294,45 @@ def cmd_doctor(args) -> int:
         "artifacts": str(CFG.artifacts_dir),
         "models_dir": str(CFG.models_dir),
         "bench": str(CFG.bench_path) + ("" if CFG.bench_path.exists()
-                                        else " (missing - run `pagex bench`)"),
+                                        else " (missing)"),
         "tier": CFG.effective_tier,
         "threads": CFG.effective_threads,
         "pdflatex": "yes" if _which("pdflatex") else
                     "no (ReportLab PDF fallback will be used)",
-        "missing_required_models": ", ".join(missing_required()) or "none",
+        "missing_models": ", ".join(CFG.missing_models()) or "none",
     })
     deps = {}
+    import contextlib
+    import io
     for mod in ("numpy", "cv2", "fitz", "PIL", "PyQt6", "docx",
-                "reportlab", "llama_cpp", "huggingface_hub"):
+                "reportlab", "llama_cpp"):
         try:
-            __import__(mod)
+            with contextlib.redirect_stdout(io.StringIO()):
+                __import__(mod)
             deps[mod] = "ok"
         except Exception as exc:
             deps[mod] = f"missing ({exc.__class__.__name__})"
     if args.json:
-        print(json.dumps({"paths": info, "deps": deps,
-                          "manifest": [e.key for e in load_manifest()]},
-                         indent=2))
+        print(json.dumps({"paths": info, "deps": deps}, indent=2))
         return 0
     print("PageX doctor " + "-" * 52)
     for k in ("mode", "platform", "python", "platformdirs", "config",
               "base_dir", "db", "artifacts", "models_dir", "bench", "tier",
-              "threads", "pdflatex", "missing_required_models",
+              "threads", "pdflatex", "missing_models",
               "config_exists"):
         print(f"  {k:<26} {info.get(k)}")
     print("  dependencies")
     for mod, state in deps.items():
         mark = "ok " if state == "ok" else "MISS"
         print(f"    [{mark}] {mod:<18} {state}")
-    if info["missing_required_models"] != "none":
-        print("\n  next: pagex models download")
+    if info["missing_models"] != "none":
+        print("\n  place the GGUF files in the models directory above")
     return 0
 
 
 def _which(name: str) -> str | None:
     import shutil
     return shutil.which(name)
-
-
-# ---------------------------------------------------------------------------
-# `pagex models` - manifest download / verify / offline pack
-# ---------------------------------------------------------------------------
-def cmd_models(args) -> int:
-    from .core.model_manifest import (download, install_pack, load_manifest,
-                                      local_path, verify)
-
-    action = getattr(args, "action", "list") or "list"
-    try:
-        entries = load_manifest()
-    except Exception as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-
-    if action == "list":
-        entries = _models_filter(entries, args)
-        rows = []
-        for e in entries:
-            p = local_path(e, args.dest)
-            rows.append({"key": e.key, "config_key": e.config_key,
-                         "role": e.role, "required": e.required,
-                         "tier": e.tier, "size_mb": round(e.size_bytes / 1e6, 1),
-                         "sha256": e.sha256, "license": e.license,
-                         "repo": f"{e.repo}/{e.file}", "url": e.download_url,
-                         "path": str(p),
-                         "exists": p.exists(),
-                         "size_on_disk": p.stat().st_size if p.exists() else 0})
-        if args.json:
-            print(json.dumps(rows, indent=2))
-            return 0
-        print(f"{'KEY':<14} {'TIER':>4} {'MB':>7} {'STATE':<8} ROLE")
-        for r in rows:
-            state = "present" if r["exists"] else "MISSING"
-            print(f"{r['key']:<14} {r['tier']:>4} {r['size_mb']:>7} "
-                  f"{state:<8} {r['role']}")
-        have = sum(1 for r in rows if r["exists"])
-        print(f"\n{have}/{len(rows)} files present in {CFG.models_dir}")
-        if have < len(rows):
-            print("download: pagex models download      "
-                  "(verify: pagex models verify)")
-        return 0
-
-    if action == "download":
-        entries = _models_filter(entries, args)
-        print(f"models dir: {CFG.models_dir}")
-        results = download(entries, dest_dir=args.dest)
-        if args.json:
-            print(json.dumps(results, indent=2))
-        else:
-            for r in results:
-                print(f"  [{r.get('status', '?'):<10}] {r['key']:<14} "
-                      f"{r.get('detail', '')}")
-        bad = [r for r in results
-               if r.get("status") in ("error", "sha-mismatch")
-               and (args.only or r.get("required"))]
-        return 1 if bad else 0
-
-    if action == "verify":
-        entries = _models_filter(entries, args)
-        rows = verify(entries, dest_dir=args.dest,
-                      hash_files=not getattr(args, "no_hash", False))
-        if args.json:
-            print(json.dumps(rows, indent=2))
-        else:
-            for r in rows:
-                mark = {"ok": "ok  ", "size-ok": "ok* ",
-                        "no-manifest-sha": "ok* "}.get(r["status"], r["status"].upper())
-                print(f"  [{mark:<12}] {r['key']:<14} {r.get('detail', '')}")
-            if not args.no_hash:
-                print("  (* = size checked only)")
-        # missing *optional* weights are a warning, not an error
-        bad = [r for r in rows
-               if r["status"] in ("size-mismatch", "sha-mismatch")
-               or (r["status"] == "missing" and r.get("required"))]
-        return 1 if bad else 0
-
-    if action == "install-pack":
-        if not args.target:
-            print("usage: pagex models install-pack <pack.zip|folder>",
-                  file=sys.stderr)
-            return 2
-        rows = install_pack(args.target, dest_dir=args.dest)
-        if args.json:
-            print(json.dumps(rows, indent=2))
-        else:
-            for r in rows:
-                print(f"  [{r.get('status', '?'):<10}] {r.get('key', ''):<14} "
-                      f"{r['file']} {r.get('detail', '')}")
-        bad = [r for r in rows if r["status"] == "sha-mismatch"]
-        return 1 if bad else 0
-
-    if action == "pack":
-        from .core.model_manifest import pack_models
-        if not args.target:
-            print("usage: pagex models pack <out.zip> [--only KEY ...]",
-                  file=sys.stderr)
-            return 2
-        try:
-            out = pack_models(args.dest or CFG.models_dir, args.only,
-                              zip_path=args.target)
-        except FileNotFoundError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 1
-        print(f"pack written: {out} ({out.stat().st_size / 1e9:.2f} GB)")
-        return 0
-
-    print(f"unknown models action {action!r}", file=sys.stderr)
-    return 2
-
-
-def _models_filter(entries, args):
-    from .core.model_manifest import select
-    tier = getattr(args, "tier", None)
-    keys = getattr(args, "only", None)
-    if keys:
-        return select(entries, keys)
-    if tier is not None:
-        return select(entries, tier=tier)
-    if getattr(args, "action", "") == "download":
-        # default download: everything required plus the tier-2 fallbacks
-        return select(entries, tier=2)
-    return entries
-
-
-# ---------------------------------------------------------------------------
-# `pagex demo` - a stranger can evaluate the project in under 2 minutes
-# ---------------------------------------------------------------------------
-def cmd_demo(args) -> int:
-    from .demo import run_demo
-    return run_demo(ingest=not args.dry_run, all_samples=args.all,
-                     db=args.db, json_out=args.json)
 
 
 # ---------------------------------------------------------------------------
@@ -551,35 +403,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dot", action="store_true", help="print graphviz DOT")
     p.set_defaults(fn=cmd_graph)
 
-    p = sub.add_parser("bench", help="hardware probe -> bench.json")
-    p.add_argument("--fast", action="store_true", help="skip the VLM phase")
-    p.set_defaults(fn=cmd_bench)
-
-    p = sub.add_parser(
-        "models", help="list / download / verify / install GGUF weights")
-    p.add_argument("action", nargs="?", default="list",
-                   choices=["list", "download", "verify", "install-pack", "pack"])
-    p.add_argument("target", nargs="?", default=None,
-                   help="pack path (install-pack) or output zip (pack)")
-    p.add_argument("--only", nargs="+", default=None,
-                   help="subset of manifest keys (e.g. --only vlm llm)")
-    p.add_argument("--tier", type=int, choices=[1, 2, 3], default=None,
-                   help="select every model up to this tier")
-    p.add_argument("--dest", default=None, help="models directory override")
-    p.add_argument("--no-hash", action="store_true",
-                   help="verify: check sizes only, skip SHA-256")
-    p.add_argument("--json", action="store_true")
-    p.set_defaults(fn=cmd_models)
-
-    p = sub.add_parser("demo", help="seed the sample corpus and print queries")
-    p.add_argument("--dry-run", action="store_true",
-                   help="print the plan without ingesting")
-    p.add_argument("--all", action="store_true",
-                   help="ingest every sample page (slower)")
-    p.add_argument("--db", default=None, help="override the SQLite path")
-    p.add_argument("--json", action="store_true")
-    p.set_defaults(fn=cmd_demo)
-
     p = sub.add_parser("doctor", help="environment / paths / dependency report")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_doctor)
@@ -588,9 +411,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("dir")
     p.add_argument("--handwritten", action="store_true")
     p.set_defaults(fn=cmd_watch)
-
-    p = sub.add_parser("smoke", help="pre-demo self check (no heavy models)")
-    p.set_defaults(fn=cmd_smoke)
 
     p = sub.add_parser("gui", help="launch the desktop shell (PyQt6)")
     p.add_argument("--db", default=None, help="override SQLite path")

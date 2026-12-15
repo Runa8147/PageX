@@ -298,7 +298,7 @@ def invalidate_cache() -> None:
 
 
 # ---------------------------------------------------------------------------
-# evaluation helper (used by pagex/eval/retrieval.py)
+# evaluation helper
 # ---------------------------------------------------------------------------
 def recall_at_k(ranked: Sequence[str], expected: Sequence[str], k: int = 5) -> float:
     if not expected:

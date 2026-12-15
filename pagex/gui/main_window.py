@@ -249,16 +249,7 @@ class MainWindow(QMainWindow):
         m_tools = self.menuBar().addMenu("&Tools")
         act_settings = QAction("Settings…", self)
         act_settings.triggered.connect(self.open_settings)
-        act_bench = QAction("Run hardware probe…", self)
-        act_bench.triggered.connect(self.run_probe)
-        act_smoke = QAction("Smoke test…", self)
-        act_smoke.triggered.connect(self.run_smoke)
-        act_models = QAction("Download models…", self)
-        act_models.triggered.connect(self.open_models_wizard)
         m_tools.addAction(act_settings)
-        m_tools.addAction(act_bench)
-        m_tools.addAction(act_smoke)
-        m_tools.addAction(act_models)
 
         m_help = self.menuBar().addMenu("&Help")
         act_about = QAction("About PageX", self)
@@ -669,61 +660,19 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Settings saved", 5000)
             self._tick_status()
 
-    def run_probe(self) -> None:
-        def job() -> str:
-            import contextlib
-            import io
-
-            from ..probe import main as probe_main
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                code = probe_main([])
-            return f"exit={code}\n{buf.getvalue()}"
-
-        def done(out: str) -> None:
-            QMessageBox.information(self, "Hardware probe", out[-3000:])
-
-        self.statusBar().showMessage("Probing hardware (LLM + VLM)…")
-        run_in_background(job, on_finished=done,
-                          on_error=lambda m: QMessageBox.warning(
-                              self, "Probe failed", m))
-
-    def run_smoke(self) -> None:
-        def job() -> str:
-            import contextlib
-            import io
-
-            from ..testing.smoke import main as smoke_main
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                code = smoke_main([])
-            return f"exit={code}\n{buf.getvalue()}"
-
-        def done(out: str) -> None:
-            QMessageBox.information(self, "Smoke test", out[-3000:])
-
-        run_in_background(job, on_finished=done,
-                          on_error=lambda m: QMessageBox.warning(
-                              self, "Smoke failed", m))
-
-    def open_models_wizard(self) -> None:
-        from .models_wizard import ModelsWizard
-        ModelsWizard(self).exec()
-
     def _hint_missing_models(self) -> None:
         try:
-            from ..core.model_manifest import missing_required
-            missing = missing_required()
+            from ..core.config import CFG
+            missing = CFG.missing_models()
         except Exception:
             return
         if missing:
             self._missing_models = list(missing)
             self.sidebar.set_status(
-                f"{len(missing)} model(s) missing · Tools → Download models",
+                f"{len(missing)} model(s) missing",
                 error=True)
             self.statusBar().showMessage(
-                f"Model(s) not installed: {', '.join(missing)} — "
-                "Tools ▸ Download models…", 20000)
+                f"Model(s) not installed: {', '.join(missing)}", 20000)
 
     def _about(self) -> None:
         from .. import __version__ as _v
@@ -776,8 +725,8 @@ class MainWindow(QMainWindow):
             if not self.activity.isVisible():
                 if self._missing_models:
                     self.sidebar.set_status(
-                        f"{len(self._missing_models)} model(s) missing · "
-                        "Tools → Download models", error=True)
+                        f"{len(self._missing_models)} model(s) missing",
+                        error=True)
                 else:
                     self.sidebar.set_status(
                         f"{state} · tier {CFG.effective_tier} · offline")
