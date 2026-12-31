@@ -32,11 +32,72 @@ _TRUE = {"1", "true", "yes", "on"}
 _NON_TOML_FIELDS = {"path", "base"}
 
 
+class ConfigError(ValueError):
+    """Raised when ``pagex.toml`` has an invalid option or value."""
+
+
+#: Bounds for numeric knobs.  Kept next to the dataclass so the schema is one
+#: readable block - the settings dialog and tests rely on the same rules.
+_INT_RANGES: dict[str, tuple[int, int]] = {
+    "n_threads": (0, 256),
+    "vlm_ctx": (512, 1 << 20),
+    "llm_ctx": (256, 1 << 20),
+    "n_batch": (1, 16384),
+    "embed_ctx": (64, 8192),
+    "embed_batch": (1, 4096),
+    "vlm_max_side": (256, 4096),
+    "vlm_max_tokens": (64, 16384),
+    "llm_max_tokens": (32, 8192),
+    "rrf_k": (1, 10000),
+    "top_k": (1, 100),
+    "chunk_tokens": (32, 8000),
+    "context_chars": (200, 100000),
+    "snippet_chars": (60, 2000),
+    "max_turns": (1, 50),
+    "max_history_tokens": (64, 16384),
+}
+_FLOAT_RANGES: dict[str, tuple[float, float]] = {
+    "nms_iou": (0.0, 1.0),
+    "min_box_frac": (0.0, 1.0),
+}
+_CHOICES: dict[str, tuple[str, ...]] = {
+    "tier": ("", "1", "2", "3"),
+}
+
+
 def _base_for(config_path: Path) -> Path:
     """Directory relative paths in *config_path* resolve against."""
     if config_path == paths.default_config_path():
         return paths.base_dir()
     return config_path.parent
+
+
+def _coerce(raw, default):
+    """Convert a TOML value to the type of its dataclass default."""
+    if isinstance(default, bool):
+        if isinstance(raw, bool):
+            return raw
+        text = str(raw).strip().lower()
+        if text in _TRUE:
+            return True
+        if text in {"0", "false", "no", "off"}:
+            return False
+        raise ValueError(f"expected a boolean (true/false), got {raw!r}")
+    if isinstance(default, int):
+        if isinstance(raw, bool) or isinstance(raw, float):
+            raise ValueError(f"expected an integer, got {raw!r}")
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"expected an integer, got {raw!r}") from None
+    if isinstance(default, float):
+        if isinstance(raw, bool):
+            raise ValueError(f"expected a number, got {raw!r}")
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"expected a number, got {raw!r}") from None
+    return str(raw)
 
 
 @dataclass
@@ -54,6 +115,7 @@ class Config:
     llm_fallback_gguf: str = "models/qwen2.5-1.5b-instruct-q4_k_m.gguf"
     embed_gguf: str = "models/all-minilm-l6-v2-q4.gguf"
     embed_alt_gguf: str = "models/bge-small-en-v1.5-q8_0.gguf"
+    provider: str = "llama_cpp"     # plugin registry key (card.core.providers)
 
     # ---- [runtime] -----------------------------------------------------
     n_threads: int = 0          # 0 -> ask bench.json / cpu_count
@@ -65,6 +127,8 @@ class Config:
     vlm_max_tokens: int = 3072
     llm_max_tokens: int = 1024
     tier: str = ""              # "" = auto (from bench.json)
+    embed_ctx: int = 512
+    embed_batch: int = 256
 
     # ---- [quality] -----------------------------------------------------
     rrf_k: int = 60
@@ -72,6 +136,10 @@ class Config:
     chunk_tokens: int = 400
     nms_iou: float = 0.5
     min_box_frac: float = 0.01
+    context_chars: int = 4000
+    snippet_chars: int = 240
+    max_turns: int = 6
+    max_history_tokens: int = 1500
 
     # bookkeeping
     path: Path = field(default=DEFAULT_PATH, repr=False)
@@ -118,45 +186,86 @@ class Config:
         target = (Path(path).expanduser().resolve() if path
                   else paths.default_config_path())
         cfg = cls(path=target, base=_base_for(target))
+        errors: list[str] = []
         if cfg.path.exists():
-            with open(cfg.path, "rb") as fh:
-                data = tomllib.load(fh)
-            flat: dict[str, object] = {}
-            for section in data.values():
-                if isinstance(section, dict):
-                    flat.update(section)
+            try:
+                with open(cfg.path, "rb") as fh:
+                    data = tomllib.load(fh)
+            except tomllib.TOMLDecodeError as exc:
+                raise ConfigError(f"{cfg.path}: malformed TOML: {exc}") from exc
             known = {f.name for f in fields(cls)} - _NON_TOML_FIELDS
-            for key, value in flat.items():
-                if key not in known:
-                    log.debug("pagex.toml: ignoring unknown key %r", key)
+            for section_name, section in data.items():
+                if not isinstance(section, dict):
+                    errors.append(f"[{section_name}]: expected a [table] section")
                     continue
-                default = getattr(cls, key)
-                if isinstance(default, bool):
-                    value = value if isinstance(value, bool) \
-                        else str(value).strip().lower() in _TRUE
-                elif isinstance(default, int) and not isinstance(default, bool):
-                    value = int(value)
-                elif isinstance(default, float):
-                    value = float(value)
-                else:
-                    value = str(value)
-                setattr(cfg, key, value)
+                for key, raw in section.items():
+                    if key not in known:
+                        errors.append(f"[{section_name}] {key}: unknown option")
+                        continue
+                    default = getattr(cls, key)
+                    try:
+                        value = _coerce(raw, default)
+                    except (TypeError, ValueError) as exc:
+                        errors.append(f"[{section_name}] {key}: {exc}")
+                        continue
+                    setattr(cfg, key, value)
         else:
             log.debug("no pagex.toml at %s - using defaults", cfg.path)
+        errors.extend(cfg.validate())
+        if errors:
+            where = str(cfg.path) if cfg.path.exists() else "defaults"
+            raise ConfigError(
+                f"invalid configuration ({where}):\n  - " + "\n  - ".join(errors))
         return cfg
+
+    def validate(self) -> list[str]:
+        """Return human-readable problems; empty list means valid."""
+        errors: list[str] = []
+        for f in fields(self):
+            if f.name in _NON_TOML_FIELDS:
+                continue
+            value = getattr(self, f.name)
+            if isinstance(value, bool):
+                continue
+            if f.name in _INT_RANGES:
+                lo, hi = _INT_RANGES[f.name]
+                if not isinstance(value, int) or isinstance(value, bool):
+                    errors.append(f"{f.name}: expected an integer, got {value!r}")
+                elif not (lo <= value <= hi):
+                    errors.append(f"{f.name}: {value} is outside [{lo}, {hi}]")
+            elif f.name in _FLOAT_RANGES:
+                lo, hi = _FLOAT_RANGES[f.name]
+                if not isinstance(value, (int, float)) or isinstance(value, bool):
+                    errors.append(f"{f.name}: expected a number, got {value!r}")
+                elif not (lo <= float(value) <= hi):
+                    errors.append(f"{f.name}: {value} is outside [{lo}, {hi}]")
+            elif f.name in _CHOICES:
+                if str(value) not in _CHOICES[f.name]:
+                    errors.append(
+                        f"{f.name}: {value!r} must be one of {_CHOICES[f.name]}")
+            elif isinstance(value, str) and not value.strip():
+                if f.name not in ("watch", "tier"):
+                    errors.append(f"{f.name}: must not be empty")
+        return errors
 
     def save(self, path: Path | str | None = None) -> Path:
         """Persist the current values back to TOML (settings dialog)."""
+        errors = self.validate()
+        if errors:
+            raise ConfigError("cannot save invalid configuration:\n  - "
+                              + "\n  - ".join(errors))
         target = Path(path) if path else self.path
         order = {
             "paths": ["db", "artifacts", "models", "watch"],
             "models": ["vlm_gguf", "vlm_mmproj", "llm_gguf",
-                       "llm_fallback_gguf", "embed_gguf", "embed_alt_gguf"],
+                       "llm_fallback_gguf", "embed_gguf", "embed_alt_gguf",
+                       "provider"],
             "runtime": ["n_threads", "vlm_ctx", "llm_ctx", "n_batch", "kv_q8",
                         "vlm_max_side", "vlm_max_tokens", "llm_max_tokens",
-                        "tier"],
+                        "tier", "embed_ctx", "embed_batch"],
             "quality": ["rrf_k", "top_k", "chunk_tokens", "nms_iou",
-                        "min_box_frac"],
+                        "min_box_frac", "context_chars", "snippet_chars",
+                        "max_turns", "max_history_tokens"],
         }
         lines: list[str] = ["# PageX runtime configuration.",
                            "# Regenerated by the GUI settings dialog.", ""]

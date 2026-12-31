@@ -28,6 +28,7 @@ from typing import Callable, Iterable, Sequence
 import numpy as np
 
 from .blocks import BLOCK_KINDS, Block, PageModel, block_id_for, page_id_for
+from .config import CFG
 
 log = logging.getLogger(__name__)
 
@@ -313,9 +314,12 @@ def _coerce_kind(value, warnings: list[str]) -> str:
 
 
 def parse_page_json(text: str, width: int, height: int, *,
-                    nms_iou: float = 0.5, min_box_frac: float = 0.01,
+                    nms_iou: float | None = None,
+                    min_box_frac: float | None = None,
                     ) -> ParsedPage:
     """Model output -> :class:`ParsedPage` with pixel-space regions."""
+    nms_iou = CFG.nms_iou if nms_iou is None else nms_iou
+    min_box_frac = CFG.min_box_frac if min_box_frac is None else min_box_frac
     warnings: list[str] = []
     data = extract_json(text)
     if isinstance(data, list):                     # bare array of regions
@@ -375,13 +379,15 @@ CropFn = Callable[[object, str], str]     # (image, prompt) -> raw model text
 
 
 def parse_with_crops(image, layout_text: str, width: int, height: int,
-                     crop_fn: CropFn, *, nms_iou: float = 0.5,
-                     min_box_frac: float = 0.01) -> ParsedPage:
+                     crop_fn: CropFn, *, nms_iou: float | None = None,
+                     min_box_frac: float | None = None) -> ParsedPage:
     """Degraded path: bboxes from a layout-only prompt, text from crop calls.
 
     Guarantees a usable result when the model refuses to emit page-level JSON
     (the single most common VLM failure mode).
     """
+    nms_iou = CFG.nms_iou if nms_iou is None else nms_iou
+    min_box_frac = CFG.min_box_frac if min_box_frac is None else min_box_frac
     warnings: list[str] = []
     layout = extract_json(layout_text)
     if isinstance(layout, dict):

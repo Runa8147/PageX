@@ -17,13 +17,13 @@ from PyQt6.QtWidgets import (QGraphicsRectItem, QGraphicsScene,
 log = logging.getLogger(__name__)
 
 KIND_COLORS = {
-    "heading": "#f59e0b",
-    "paragraph": "#3b82f6",
-    "math": "#a855f7",
-    "table": "#14b8a6",
-    "diagram": "#ef4444",
-    "caption": "#64748b",
-    "note": "#22c55e",
+    "heading": "#D97706",
+    "paragraph": "#2563EB",
+    "math": "#0E8C8C",
+    "table": "#0891B2",
+    "diagram": "#D15A5A",
+    "caption": "#64748B",
+    "note": "#16A34A",
 }
 
 
@@ -134,11 +134,9 @@ class PageViewer(QWidget):
         path = page.get("image_path")
         pix = QPixmap()
         if path:
-            resolved = Path(str(path))
-            if not resolved.is_absolute():
-                from ..core.config import CFG
-                resolved = CFG.artifacts_dir / resolved
-            if resolved.exists():
+            from ..services.media import artifact_path
+            resolved = artifact_path(path)
+            if resolved is not None:
                 pix.load(str(resolved))
         if pix.isNull():
             w = int(page.get("width") or 800)
@@ -198,7 +196,7 @@ class PageViewer(QWidget):
             active = bid in block_ids
             pen = item.pen()
             pen.setWidthF(2.8 if active else 1.4)
-            pen.setColor(QColor("#dc2626") if active else
+            pen.setColor(QColor("#D14343") if active else
                          QColor(KIND_COLORS.get(_kind_of(self._blocks, bid), "#6b7280")))
             item.setPen(pen)
             if active:
@@ -224,7 +222,7 @@ class PageViewer(QWidget):
         except Exception:
             dark = False
         self.view.setBackgroundBrush(
-            QColor("#0b1220") if dark else QColor("#e8edf3"))
+            QColor("#0B1626") if dark else QColor("#EDF4FB"))
 
 
 def _kind_of(blocks: list[dict], block_id: str) -> str:
@@ -249,7 +247,7 @@ class _ZoomView(QGraphicsView):
             dark = is_dark(QApplication.instance())
         except Exception:
             dark = False
-        self.setBackgroundBrush(QColor("#0b1220" if dark else "#e8edf3"))
+        self.setBackgroundBrush(QColor("#0B1626" if dark else "#EDF4FB"))
 
     def wheelEvent(self, event):                    # noqa: N802 - Qt API
         delta = event.angleDelta().y()

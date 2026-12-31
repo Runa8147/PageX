@@ -1,9 +1,10 @@
-"""Main shell: a quiet sidebar + one focused canvas.
+"""Main shell: quiet sidebar + one focused canvas + live activity strip.
 
-The window is built around three destinations (Library, Reader, Ask) and a
-single activity strip.  Everything expensive - ingest, search, RAG, export -
-still runs through ``gui.workers``; this module only orchestrates and never
-calls a model from the GUI thread.
+Destinations are Library, Reader and Ask.  Widgets talk only to application
+services/presenters; all expensive work (ingest, search, RAG streaming,
+export, block re-embedding) runs through ``gui.workers`` on the Qt thread
+pool and reports progress/tokens/stages back through signals, so a slow CPU
+model never freezes the window.
 """
 from __future__ import annotations
 
@@ -12,14 +13,17 @@ import threading
 import time
 from pathlib import Path
 
-from PyQt6.QtCore import QTimer, Qt
+from PyQt6.QtCore import QTimer, Qt, pyqtSlot
 from PyQt6.QtGui import QAction, QKeySequence
 from PyQt6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout,
                              QLabel, QMainWindow, QMessageBox, QProgressBar,
                              QPushButton, QStackedWidget, QVBoxLayout, QWidget)
 
-from ..core.config import CFG
-from ..core.store import Store
+from ..services.chat import ChatService
+from ..services.library import LibraryService
+from ..services.reader import ReaderService
+from ..services.runtime import RuntimeService, open_store
+from ..services.settings import SettingsService
 from .chat_pane import ChatPane
 from .export_dialog import ExportDialog
 from .library_view import LibraryView
@@ -41,6 +45,10 @@ STAGE_LABELS = {
     "ready": "Ready to search",
     "enrich": "Enriching concepts",
     "done": "Finished",
+    "searching": "Searching your library",
+    "embedding": "Embedding query",
+    "model": "Loading model",
+    "generating": "Writing answer",
 }
 
 EXTENSIONS = {"tex": "tex", "clean-tex": "tex", "pdf": "pdf", "docx": "docx",
@@ -51,7 +59,7 @@ class _StackCompat:
     """Small compatibility shim for integrations/tests that expect tabs.
 
     The product no longer uses a QTabWidget, but keeping this tiny facade lets
-    older code address the three destinations without reintroducing tab chrome.
+    older code address the logical destinations without reintroducing tabs.
     """
 
     LABELS = ("Viewer", "Editor", "Search results", "LaTeX (SSOT)", "Chat")
@@ -90,12 +98,18 @@ class _StackCompat:
 class MainWindow(QMainWindow):
     """The whole desktop shell."""
 
-    def __init__(self, store: Store | None = None):
+    def __init__(self, store=None):
         super().__init__()
-        self.store = store or Store()
+        self.store = store or open_store()
+        # application services (UI never touches SQLite/models directly)
+        self.library_service = LibraryService(self.store)
+        self.chat_service = ChatService(self.store)
+        self.reader_service = ReaderService(self.store)
+        self.settings_service = SettingsService()
+        self.runtime_service = RuntimeService()
         self.setWindowTitle("PageX")
-        self.resize(1420, 900)
-        self.setMinimumSize(1080, 680)
+        self.resize(1440, 920)
+        self.setMinimumSize(1100, 700)
         self._doc_id: str | None = None
         self._watch_state = None
         self._cancel_event: threading.Event | None = None
@@ -109,7 +123,7 @@ class MainWindow(QMainWindow):
         self._tick_status()
         self._sync_theme_ui()
         QTimer.singleShot(0, self._hint_missing_models)
-        if self.store.list_documents():
+        if self.library_service.list_documents():
             self.show_ask()
         else:
             self.show_library()
@@ -132,19 +146,19 @@ class MainWindow(QMainWindow):
         main = QWidget()
         main.setObjectName("root")
         main_layout = QVBoxLayout(main)
-        main_layout.setContentsMargins(18, 14, 18, 10)
-        main_layout.setSpacing(10)
+        main_layout.setContentsMargins(28, 22, 28, 12)
+        main_layout.setSpacing(12)
 
         self.stack = QStackedWidget()
-        self.library = LibraryView(self.store)
-        self.reader = ReaderView(self.store)
-        self.chat = ChatPane(self.store)
+        self.library = LibraryView(self.store, service=self.library_service)
+        self.reader = ReaderView(self.store, service=self.reader_service)
+        self.chat = ChatPane(self.store, service=self.chat_service)
         self.stack.addWidget(self.library)
         self.stack.addWidget(self.reader)
         self.stack.addWidget(self.chat)
         main_layout.addWidget(self.stack, 1)
 
-        # The activity strip is only visible while something is happening.
+        # The activity strip is only visible while an import is running.
         self.activity = QFrame()
         self.activity.setObjectName("activity")
         act = QHBoxLayout(self.activity)
@@ -178,13 +192,15 @@ class MainWindow(QMainWindow):
         self.theme_btn = self.sidebar.theme_btn
         self.tabs = _StackCompat(self)
 
-        # -- status bar -------------------------------------------------
+        # -- transient status line (visible only while a message is shown) -
         self.model_label = QLabel("no model loaded")
         self.model_label.setObjectName("muted")
         self.db_label = QLabel("")
         self.db_label.setObjectName("muted")
-        self.statusBar().addWidget(self.model_label, 1)
-        self.statusBar().addPermanentWidget(self.db_label)
+        sb = self.statusBar()
+        sb.setSizeGripEnabled(False)
+        sb.hide()
+        sb.messageChanged.connect(lambda m: sb.setVisible(bool(m)))
 
         self._build_menu()
 
@@ -270,6 +286,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def _wire(self) -> None:
         self.sidebar.importRequested.connect(self._pick_ingest)
+        self.sidebar.newQuestionRequested.connect(self.new_question)
         self.sidebar.libraryRequested.connect(self.show_library)
         self.sidebar.askRequested.connect(self.show_ask)
         self.sidebar.settingsRequested.connect(self.open_settings)
@@ -303,8 +320,16 @@ class MainWindow(QMainWindow):
     def show_ask(self) -> None:
         self.stack.setCurrentWidget(self.chat)
         self.sidebar.set_active("ask")
-        self.chat.input.setFocus()
+        if not self.chat.presenter.busy:
+            self.chat.input.setFocus()
         self.chat.input.setPlaceholderText("Ask anything across your notes…")
+
+    def new_question(self) -> None:
+        """Start a fresh conversation from the sidebar."""
+        if self.chat.presenter.busy:
+            return
+        self.chat.new_session()
+        self.show_ask()
 
     def show_reader(self) -> None:
         self.stack.setCurrentWidget(self.reader)
@@ -356,8 +381,7 @@ class MainWindow(QMainWindow):
     def _pick_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Import folder")
         if folder:
-            from ..core.watch import scan
-            files = scan(folder)
+            files = self.library_service.scan_folder(folder)
             if files:
                 self.ingest_paths(files)
             else:
@@ -365,31 +389,17 @@ class MainWindow(QMainWindow):
                     self, "PageX", f"No ingestible files in {folder}")
 
     def refresh_library(self) -> None:
-        docs = self.store.list_documents()
-        self.library.refresh_table(docs)
+        docs = self.library_service.list_documents()
+        stats = self.library_service.stats()
+        self.library.refresh_table(docs, stats)
         self.sidebar.set_documents(docs)
         self.chat.set_documents(docs)
+        self.chat.refresh_history()
         self.db_label.setText(
-            f"{Path(CFG.db).name} · {self.store.count_chunks()} chunks")
+            f"{self.runtime_service.db_name()} · {stats['chunks']} chunks")
 
     def _reserve_documents(self, paths: list[Path]) -> None:
-        """Make import rows visible immediately, before the first page lands."""
-        from ..core.pipeline import infer_kind
-        from ..core.preprocess import page_count
-        from ..core.store import new_id
-        for path in paths:
-            resolved = Path(path).resolve()
-            if not resolved.exists() or self.store.find_document_by_source(
-                    str(resolved)):
-                continue
-            n_pages = 0
-            try:
-                n_pages = page_count(resolved)
-            except Exception:
-                pass
-            self.store.put_document(new_id("doc"), resolved.stem, str(resolved),
-                                    infer_kind(resolved), n_pages=n_pages,
-                                    status="queued")
+        self.library_service.reserve_documents(paths)
 
     def ingest_paths(self, paths: list) -> None:
         paths = [Path(p).resolve() for p in paths if Path(p).exists()]
@@ -460,9 +470,8 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Import failed: {message}", 9000)
             self.sidebar.set_status("Import failed", error=True)
 
-        from ..core.pipeline import ingest_paths as _ingest
         self._ingest_worker = run_in_background(
-            _ingest, paths, store=self.store,
+            self.library_service.ingest_paths, paths,
             cancel=self._cancel_event.is_set,
             on_finished=done, on_error=failed,
             on_progress=on_progress, on_page=on_page)
@@ -503,7 +512,7 @@ class MainWindow(QMainWindow):
             self.refresh_library()
 
     def open_document(self, doc_id: str) -> None:
-        doc = self.store.get_document(doc_id)
+        doc = self.reader_service.document(doc_id)
         if not doc:
             return
         self._doc_id = doc_id
@@ -524,7 +533,7 @@ class MainWindow(QMainWindow):
             self.refresh_library()
             self.statusBar().showMessage("Document deleted", 5000)
 
-        run_in_background(self.store.delete_document, doc_id,
+        run_in_background(self.library_service.delete_document, doc_id,
                           on_finished=done,
                           on_error=lambda m: self.statusBar().showMessage(
                               f"Delete failed: {m}", 8000))
@@ -537,15 +546,12 @@ class MainWindow(QMainWindow):
             self.reader._reload_source()
 
     def _persist_block_edit(self, payload: dict) -> None:
-        from ..core.pipeline import save_block_edit
-
         def done(result) -> None:
             self.editor.apply_result(result)
             self.reader.refresh()
 
-        run_in_background(save_block_edit, self.store, payload["block_id"],
-                          text=payload["text"], latex=payload["latex"],
-                          kind=payload["kind"], on_finished=done,
+        run_in_background(self.reader_service.save_block, payload,
+                          on_finished=done,
                           on_error=lambda m: self.editor.status.setText(
                               f"save failed: {m}"))
 
@@ -560,19 +566,22 @@ class MainWindow(QMainWindow):
         self.reader.show_citation(citation)
 
     # ------------------------------------------------------------------
-    # search / ask
+    # search / ask (worker + streaming + presenter)
     # ------------------------------------------------------------------
     def run_search(self, query: str) -> None:
         query = (query or "").strip()
         if not query:
             return
         self.show_ask()
-        self.chat.set_busy(True)
+        if not self.chat.presenter.busy:
+            self.chat.presenter.begin_search(query)
+        else:
+            self.chat.set_busy(True)
         self.statusBar().showMessage(f'Searching: {query}…')
         doc_ids = self.chat.scope_doc_ids() or None
 
         def done(result) -> None:
-            self.chat.show_results(result)
+            self.chat.presenter.complete_search(result)
             self.show_ask()
             self.statusBar().showMessage(
                 f"{len(getattr(result, 'citations', []))} result(s) · "
@@ -580,8 +589,8 @@ class MainWindow(QMainWindow):
                 f"bm25 {len(result.rankers.get('bm25', []))} / "
                 f"graph {len(result.rankers.get('graph', []))}", 6000)
 
-        from ..core.retrieve import search
-        run_in_background(search, self.store, query, doc_ids=doc_ids,
+        run_in_background(self.chat_service.search, query,
+                          doc_ids=doc_ids,
                           on_finished=done,
                           on_error=lambda m: (
                               self.chat.show_error(m),
@@ -595,23 +604,38 @@ class MainWindow(QMainWindow):
 
     def ask(self, query: str, session_id: str | None = None,
             doc_ids: list[str] | None = None) -> None:
+        query = (query or "").strip()
+        if not query:
+            return
         self.show_ask()
-        self.chat.set_busy(True)
-        from ..core.rag import answer_query
+        if not self.chat.presenter.busy:
+            req = self.chat.presenter.begin_ask(query, doc_ids)
+            if req:
+                session_id = session_id or req["session_id"]
+
+        def job(q, session_id=None, doc_ids=None, on_stage=None, on_token=None):
+            return self.chat_service.answer(
+                q, session_id=session_id, doc_ids=doc_ids or None,
+                on_token=on_token, progress=on_stage)
 
         def done(result) -> None:
-            self.chat.show_answer(
-                result.answer, [c.to_dict() for c in result.citations],
-                elapsed_s=result.seconds)
-            self.chat.session_id = result.session_id or session_id
+            self.chat.presenter.complete_answer(result)
             self.statusBar().showMessage(
                 "Answer grounded in your library", 5000)
 
-        run_in_background(answer_query, self.store, query,
-                          session_id=session_id,
-                          doc_ids=doc_ids or None,
+        run_in_background(job, query, session_id=session_id, doc_ids=doc_ids,
                           on_finished=done,
-                          on_error=lambda m: self.chat.show_error(m))
+                          on_error=lambda m: self.chat.show_error(m),
+                          on_stage=self._on_ask_stage,
+                          on_token=self._on_ask_token)
+
+    @pyqtSlot(str)
+    def _on_ask_stage(self, stage: str) -> None:
+        self.chat.presenter.on_stage(stage)
+
+    @pyqtSlot(str)
+    def _on_ask_token(self, token: str) -> None:
+        self.chat.presenter.on_token(token)
 
     # ------------------------------------------------------------------
     # export
@@ -638,25 +662,18 @@ class MainWindow(QMainWindow):
         }
         out, _ = QFileDialog.getSaveFileName(
             self, "Export document",
-            str(Path(CFG.artifacts_dir) / default),
+            str(Path(self.settings_service.artifacts_dir) / default),
             filters.get(fmt, "All files (*)"))
         if not out:
             return
-        from ..core.blocks import document_from_store
-        from ..core.latex_export import export_document as _export
-
-        def job() -> str:
-            doc = document_from_store(self.store, self._doc_id)
-            if doc is None:
-                raise ValueError("document could not be loaded")
-            path = _export(doc, out, fmt, pdf_layout=layout)
-            return str(path)
+        doc_id = self._doc_id
 
         def done(path: str) -> None:
             self.statusBar().showMessage(f"Exported {path}", 9000)
 
         run_in_background(
-            job, on_finished=done,
+            self.reader_service.export, doc_id, out, fmt, pdf_layout=layout,
+            on_finished=done,
             on_error=lambda m: QMessageBox.warning(
                 self, "Export failed", str(m)))
 
@@ -664,7 +681,7 @@ class MainWindow(QMainWindow):
     # tools / settings
     # ------------------------------------------------------------------
     def open_settings(self) -> None:
-        dlg = SettingsDialog(self)
+        dlg = SettingsDialog(self, service=self.settings_service)
         if dlg.exec():
             self.statusBar().showMessage("Settings saved", 5000)
             self._tick_status()
@@ -711,11 +728,7 @@ class MainWindow(QMainWindow):
         ModelsWizard(self).exec()
 
     def _hint_missing_models(self) -> None:
-        try:
-            from ..core.model_manifest import missing_required
-            missing = missing_required()
-        except Exception:
-            return
+        missing = self.runtime_service.missing_models()
         if missing:
             self._missing_models = list(missing)
             self.sidebar.set_status(
@@ -746,8 +759,8 @@ class MainWindow(QMainWindow):
                     "Set a watch folder in Settings → Runtime first.")
                 self.library.watch_btn.setChecked(False)
                 return
-            from ..core.watch import WatchState
-            self._watch_state = WatchState(folder, debounce_s=0.5)
+            self._watch_state = self.library_service.make_watch_state(
+                folder, debounce_s=0.5)
             self._watch_timer.start()
             self.statusBar().showMessage(f"Watching {folder}", 6000)
         else:
@@ -766,13 +779,8 @@ class MainWindow(QMainWindow):
     # status
     # ------------------------------------------------------------------
     def _tick_status(self) -> None:
-        from ..core import models
         try:
-            state = models.HEAVY.state()
-            rss = models.rss_gb()
-            self.model_label.setText(
-                f"{state} · {rss:.2f} GB · tier {CFG.effective_tier} · "
-                f"{CFG.effective_threads} thread(s)")
+            self.model_label.setText(self.runtime_service.status_text())
             if not self.activity.isVisible():
                 if self._missing_models:
                     self.sidebar.set_status(
@@ -780,7 +788,7 @@ class MainWindow(QMainWindow):
                         "Tools → Download models", error=True)
                 else:
                     self.sidebar.set_status(
-                        f"{state} · tier {CFG.effective_tier} · offline")
+                        self.runtime_service.sidebar_status_text())
         except Exception as exc:
             self.model_label.setText(f"status unavailable: {exc}")
 
@@ -794,12 +802,11 @@ class MainWindow(QMainWindow):
             super().dragEnterEvent(event)
 
     def dropEvent(self, event):                     # noqa: N802 - Qt API
-        from ..core.watch import scan
         paths: list[Path] = []
         for url in event.mimeData().urls():
             p = Path(url.toLocalFile())
             if p.is_dir():
-                paths.extend(scan(p))
+                paths.extend(self.library_service.scan_folder(p))
             elif p.is_file():
                 paths.append(p)
         if paths:
@@ -817,6 +824,7 @@ class MainWindow(QMainWindow):
         self._watch_timer.stop()
         self._status_timer.stop()
         self._page_refresh_timer.stop()
+        self.chat._stream_timer.stop()
         drained = wait_all(8000)
         if not drained or active_thread_count():
             # A model call can outlive the close animation.  Never close the
@@ -824,10 +832,6 @@ class MainWindow(QMainWindow):
             log.warning("closing while %d worker(s) are still active",
                         active_thread_count())
         else:
-            try:
-                from ..core.models import HEAVY
-                HEAVY.release()
-            except Exception:
-                pass
+            self.runtime_service.release_models()
             self.store.close_all()
         super().closeEvent(event)

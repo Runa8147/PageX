@@ -1,11 +1,11 @@
 """Reader canvas: page rail + document canvas + block inspector.
 
 The old app split this across a Viewer tab, an Editor tab and a LaTeX tab.
-Here the page, its blocks and the derived LaTeX live in one workspace.
+Here the page, its blocks and the derived LaTeX live in one workspace.  Data
+access and state live in :class:`ReaderPresenter` + :class:`ReaderService`.
 """
 from __future__ import annotations
 
-import json
 import logging
 from pathlib import Path
 
@@ -15,8 +15,8 @@ from PyQt6.QtWidgets import (QDialog, QFrame, QHBoxLayout, QLabel,
                              QListWidget, QListWidgetItem, QPlainTextEdit,
                              QPushButton, QSplitter, QVBoxLayout, QWidget)
 
-from ..core.blocks import blocks_to_annotated_tex, document_from_store
-from ..core.config import CFG
+from ..presenters.reader import ReaderPresenter
+from ..services.reader import ReaderService
 from .editor import BlockEditor
 from .viewer import PageViewer
 
@@ -28,9 +28,11 @@ class ReaderView(QWidget):
     askRequested = pyqtSignal(str)                 # doc_id
     exportRequested = pyqtSignal()
 
-    def __init__(self, store, parent=None):
+    def __init__(self, store, parent=None, *, service=None, presenter=None):
         super().__init__(parent)
         self.store = store
+        self.service = service or ReaderService(store)
+        self.presenter = presenter or ReaderPresenter(self.service)
         self.doc_id: str | None = None
         self._pages: list[dict] = []
         self._blocks: list[dict] = []
@@ -46,13 +48,19 @@ class ReaderView(QWidget):
         bar.setSpacing(8)
         self.back_btn = QPushButton("←  Library")
         self.back_btn.setObjectName("ghostButton")
+        self.back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.back_btn.clicked.connect(self.backRequested.emit)
+        titles = QVBoxLayout()
+        titles.setSpacing(1)
         self.title_label = QLabel("No document open")
-        self.title_label.setObjectName("pageTitle")
+        self.title_label.setObjectName("readerTitle")
         self.meta_label = QLabel("")
         self.meta_label.setObjectName("muted")
+        titles.addWidget(self.title_label)
+        titles.addWidget(self.meta_label)
         self.ask_btn = QPushButton("Ask this document")
         self.ask_btn.setProperty("primary", True)
+        self.ask_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.ask_btn.clicked.connect(
             lambda: self.doc_id and self.askRequested.emit(self.doc_id))
         self.source_btn = QPushButton("LaTeX")
@@ -68,8 +76,8 @@ class ReaderView(QWidget):
         self.inspector_btn.setChecked(True)
         self.inspector_btn.toggled.connect(self._toggle_inspector)
         bar.addWidget(self.back_btn)
-        bar.addWidget(self.title_label)
-        bar.addWidget(self.meta_label)
+        bar.addSpacing(4)
+        bar.addLayout(titles)
         bar.addStretch(1)
         bar.addWidget(self.inspector_btn)
         bar.addWidget(self.source_btn)
@@ -82,7 +90,7 @@ class ReaderView(QWidget):
         self.pages_list = QListWidget()
         self.pages_list.setObjectName("pageRail")
         self.pages_list.setIconSize(QSize(62, 84))
-        self.pages_list.setFixedWidth(104)
+        self.pages_list.setFixedWidth(108)
         self.pages_list.currentRowChanged.connect(self._on_page_row)
         body.addWidget(self.pages_list)
 
@@ -91,19 +99,19 @@ class ReaderView(QWidget):
         body.addWidget(self.viewer)
 
         self.inspector = QFrame()
-        self.inspector.setObjectName("card")
+        self.inspector.setObjectName("panel")
         self.inspector.setMinimumWidth(360)
         self.inspector.setMaximumWidth(470)
         il = QVBoxLayout(self.inspector)
-        il.setContentsMargins(8, 8, 8, 8)
-        self.editor = BlockEditor(self.store, compact=True)
+        il.setContentsMargins(10, 10, 10, 10)
+        self.editor = BlockEditor(self.store, compact=True, service=self.service)
         il.addWidget(self.editor)
         body.addWidget(self.inspector)
 
         body.setStretchFactor(0, 0)
         body.setStretchFactor(1, 1)
         body.setStretchFactor(2, 0)
-        body.setSizes([104, 700, 400])
+        body.setSizes([108, 700, 400])
         root.addWidget(body, 1)
 
         self.source_edit = QPlainTextEdit()
@@ -116,23 +124,29 @@ class ReaderView(QWidget):
             lambda bid: self.viewer.highlight_block(bid, select=True))
 
     # ------------------------------------------------------------------
-    def set_document(self, doc_id: str) -> None:
-        doc_row = self.store.get_document(doc_id)
-        if not doc_row:
-            return
-        self.doc_id = doc_id
-        self.title_label.setText(str(doc_row.get("title") or doc_id))
-        self._pages = self.store.get_pages(doc_id)
-        self._blocks = self.store.get_blocks(doc_id=doc_id)
+    def _apply_presenter(self, *, reset: bool = False) -> None:
+        p = self.presenter
+        self.doc_id = p.doc_id
+        self._pages = list(p.pages)
+        self._blocks = list(p.blocks)
+        self.title_label.setText(p.title)
         self._fill_page_rail()
         self.viewer.set_document(self._pages, self._blocks)
         page = self.viewer.current_page()
         self.editor.set_page(page.get("page_id") if page else None)
-        self._reload_source()
-        self._update_meta()
-        self.inspector.setVisible(self.inspector_btn.isChecked())
+        self.source_edit.setPlainText(p.source)
+        self.export_btn.setEnabled(bool(p.source))
+        self.meta_label.setText(p.meta_text())
+        if reset:
+            self.inspector.setVisible(self.inspector_btn.isChecked())
+
+    def set_document(self, doc_id: str) -> None:
+        if not self.presenter.open(doc_id):
+            return
+        self._apply_presenter(reset=True)
 
     def clear(self) -> None:
+        self.presenter.clear()
         self.doc_id = None
         self._pages = []
         self._blocks = []
@@ -150,15 +164,20 @@ class ReaderView(QWidget):
             return
         page = self.viewer.current_page()
         current_no = int(page["page_no"]) if page else 1
-        self._pages = self.store.get_pages(self.doc_id)
-        self._blocks = self.store.get_blocks(doc_id=self.doc_id)
+        if not self.presenter.refresh():
+            return
+        self.doc_id = self.presenter.doc_id
+        self._pages = list(self.presenter.pages)
+        self._blocks = list(self.presenter.blocks)
+        self.title_label.setText(self.presenter.title)
         self._fill_page_rail()
         self.viewer.set_document(self._pages, self._blocks)
         self.viewer.goto(max(0, min(current_no - 1, len(self._pages) - 1)))
         page = self.viewer.current_page()
         self.editor.set_page(page.get("page_id") if page else None)
-        self._reload_source()
-        self._update_meta()
+        self.source_edit.setPlainText(self.presenter.source)
+        self.export_btn.setEnabled(bool(self.presenter.source))
+        self.meta_label.setText(self.presenter.meta_text())
 
     def show_citation(self, citation: dict) -> None:
         if not self.doc_id:
@@ -196,22 +215,20 @@ class ReaderView(QWidget):
     def _thumb(self, page: dict) -> QPixmap | None:
         meta = page.get("meta") or {}
         if isinstance(meta, str):
+            import json
             try:
                 meta = json.loads(meta or "{}")
             except Exception:
                 meta = {}
         candidates = [meta.get("thumb"), page.get("image_path")]
         for candidate in candidates:
-            if not candidate:
+            path = self.service.artifact_path(candidate)
+            if path is None:
                 continue
-            path = Path(candidate)
-            if not path.is_absolute():
-                path = CFG.artifacts_dir / path
-            if path.exists():
-                pix = QPixmap(str(path))
-                if not pix.isNull():
-                    return pix.scaled(62, 84, Qt.AspectRatioMode.KeepAspectRatio,
-                                      Qt.TransformationMode.SmoothTransformation)
+            pix = QPixmap(str(path))
+            if not pix.isNull():
+                return pix.scaled(62, 84, Qt.AspectRatioMode.KeepAspectRatio,
+                                  Qt.TransformationMode.SmoothTransformation)
         return None
 
     def _sync_rail(self) -> None:
@@ -237,24 +254,18 @@ class ReaderView(QWidget):
     def _toggle_inspector(self, on: bool) -> None:
         self.inspector.setVisible(bool(on))
 
+    def _update_meta(self) -> None:
+        self.meta_label.setText(self.presenter.meta_text())
+
     def _reload_source(self) -> None:
         if not self.doc_id:
             self.source_edit.clear()
             return
-        doc = document_from_store(self.store, self.doc_id)
-        if doc:
-            self.source_edit.setPlainText(blocks_to_annotated_tex(doc))
+        source = self.service.annotated_tex(self.doc_id)
+        self.presenter.source = source
+        if source:
+            self.source_edit.setPlainText(source)
             self.export_btn.setEnabled(True)
         else:
             self.source_edit.clear()
             self.export_btn.setEnabled(False)
-
-    def _update_meta(self) -> None:
-        row = self.store.get_document(self.doc_id) if self.doc_id else None
-        status = str((row or {}).get("status") or "")
-        n_pages = len(self._pages)
-        n_blocks = len(self._blocks)
-        bits = [f"{n_pages} page(s)", f"{n_blocks} block(s)"]
-        if status and status != "ready":
-            bits.append(status)
-        self.meta_label.setText(" · ".join(bits))

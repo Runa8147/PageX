@@ -20,7 +20,7 @@ from typing import Iterable, Sequence
 import numpy as np
 
 from .config import CFG
-from .models import embed_texts
+from .providers import get_provider
 from .store import Chunk, Citation, Store
 
 log = logging.getLogger(__name__)
@@ -155,7 +155,8 @@ class SearchResult:
                             for k, v in self.rankers.items()}}
 
 
-def _snippet(text: str, query: str, width: int = 240) -> str:
+def _snippet(text: str, query: str, width: int | None = None) -> str:
+    width = int(width if width is not None else CFG.snippet_chars)
     text = " ".join((text or "").split())
     if not text:
         return ""
@@ -213,9 +214,11 @@ def _page_no_from_id(page_id: str) -> int:
 # ---------------------------------------------------------------------------
 def search(store: Store, query: str, *, k: int | None = None,
            doc_ids: Sequence[str] | None = None, use_graph: bool = True,
-           embedder=embed_texts) -> SearchResult:
+           embedder=None) -> SearchResult:
     """Hybrid search: vector + BM25 (+ graph), fused with RRF."""
     k = k or CFG.top_k
+    if embedder is None:
+        embedder = get_provider().embed
     query = (query or "").strip()
     result = SearchResult(query=query)
     if not query:

@@ -25,6 +25,8 @@ class WorkerSignals(QObject):
     """Marshalled back onto the GUI thread by Qt's signal loop."""
     progress = pyqtSignal(str, int, int)      # stage, current, total
     page = pyqtSignal(str, int)               # doc_id, page_no (live pages)
+    stage = pyqtSignal(str)                   # coarse AI stage name
+    token = pyqtSignal(str)                   # streaming answer token
     finished = pyqtSignal(object)             # result payload
     error = pyqtSignal(str)                   # message (traceback in logs)
 
@@ -35,7 +37,9 @@ class FnWorker(QRunnable):
     def __init__(self, fn: Callable, *args, on_finished: Callable | None = None,
                  on_error: Callable | None = None,
                  on_progress: Callable | None = None,
-                 on_page: Callable | None = None, **kwargs):
+                 on_page: Callable | None = None,
+                 on_stage: Callable | None = None,
+                 on_token: Callable | None = None, **kwargs):
         super().__init__()
         self.fn, self.args, self.kwargs = fn, args, kwargs
         self.signals = WorkerSignals()
@@ -47,6 +51,10 @@ class FnWorker(QRunnable):
             self.signals.progress.connect(on_progress)
         if on_page:
             self.signals.page.connect(on_page)
+        if on_stage:
+            self.signals.stage.connect(on_stage)
+        if on_token:
+            self.signals.token.connect(on_token)
         self.signals.finished.connect(self._release)
         self.signals.error.connect(self._release)
         self.setAutoDelete(True)
@@ -56,13 +64,26 @@ class FnWorker(QRunnable):
 
     # -- progress adapter ------------------------------------------------
     def _progress_adapter(self):
-        def emit(stage: str, cur: int, total: int) -> None:
-            self.signals.progress.emit(str(stage), int(cur), int(total))
+        def emit(stage: str, cur: int = 0, total: int = 0) -> None:
+            # Core functions use either (stage, cur, total) [ingest] or
+            # (stage) [RAG]; accept both shapes safely.
+            self.signals.progress.emit(str(stage), int(cur or 0),
+                                       int(total or 0))
         return emit
 
     def _page_adapter(self):
         def emit(doc_id: str, page_no: int) -> None:
             self.signals.page.emit(str(doc_id), int(page_no))
+        return emit
+
+    def _stage_adapter(self):
+        def emit(stage: str) -> None:
+            self.signals.stage.emit(str(stage))
+        return emit
+
+    def _token_adapter(self):
+        def emit(token: str) -> None:
+            self.signals.token.emit(str(token))
         return emit
 
     def run(self) -> None:                      # executed on a pool thread
@@ -72,6 +93,10 @@ class FnWorker(QRunnable):
                 self.kwargs["progress"] = self._progress_adapter()
             if "on_page" in code and "on_page" not in self.kwargs:
                 self.kwargs["on_page"] = self._page_adapter()
+            if "on_stage" in code and "on_stage" not in self.kwargs:
+                self.kwargs["on_stage"] = self._stage_adapter()
+            if "on_token" in code and "on_token" not in self.kwargs:
+                self.kwargs["on_token"] = self._token_adapter()
             result = self.fn(*self.args, **self.kwargs)
         except Exception as exc:                # noqa: BLE001 - surface to UI
             log.error("worker %s failed: %s", getattr(self.fn, "__name__", self.fn),
@@ -95,10 +120,13 @@ def run_in_background(fn: Callable, *args,
                       on_error: Callable | None = None,
                       on_progress: Callable | None = None,
                       on_page: Callable | None = None,
+                      on_stage: Callable | None = None,
+                      on_token: Callable | None = None,
                       **kwargs) -> FnWorker:
     """Schedule *fn* on the shared thread pool and return the worker."""
     worker = FnWorker(fn, *args, on_finished=on_finished, on_error=on_error,
-                      on_progress=on_progress, on_page=on_page, **kwargs)
+                      on_progress=on_progress, on_page=on_page,
+                      on_stage=on_stage, on_token=on_token, **kwargs)
     _ACTIVE_WORKERS.add(worker)
     QThreadPool.globalInstance().start(worker)
     return worker

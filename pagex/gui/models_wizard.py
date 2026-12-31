@@ -1,8 +1,8 @@
 """First-run model wizard: download / verify / install an offline pack.
 
-Thin Qt shell over :mod:`pagex.core.model_manifest` - literally the same
-functions ``pagex models download|verify|install-pack`` call, so the GUI and
-the CLI can never disagree about what is installed.
+Thin Qt shell over :class:`pagex.services.settings.SettingsService` - the same
+manifest operations the CLI uses, so the GUI and CLI can never disagree about
+what is installed.  No model-manifest or config imports live in this widget.
 
 Threading follows the ADR-001 contract: the dialog never downloads on the UI
 thread.  Work runs on ``QThreadPool`` via :func:`gui.workers.run_in_background`
@@ -18,8 +18,7 @@ from PyQt6.QtWidgets import (QDialog, QFileDialog, QHBoxLayout, QHeaderView,
                              QLabel, QMessageBox, QProgressBar, QPushButton,
                              QTableWidget, QTableWidgetItem, QVBoxLayout)
 
-from ..core import model_manifest as mm
-from ..core.config import CFG
+from ..services.settings import SettingsService
 from .workers import run_in_background
 
 log = logging.getLogger(__name__)
@@ -30,18 +29,19 @@ _MB = 1_000_000
 class ModelsWizard(QDialog):
     """Table of every weight + Download / Verify / Install-from-pack buttons."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, service: SettingsService | None = None):
         super().__init__(parent)
+        self.service = service or SettingsService()
         self.setWindowTitle("PageX - models")
         self.resize(720, 460)
-        self.entries = mm.load_manifest()
-        self._active: list[mm.ModelEntry] = []
+        self.entries: list[dict] = self.service.model_entries()
+        self._active: list[dict] = []
         self._done: dict[str, int] = {}
         self._busy = False
 
         root = QVBoxLayout(self)
         root.setSpacing(8)
-        self.header = QLabel(f"Models directory: {CFG.models_dir}")
+        self.header = QLabel(f"Models directory: {self.service.models_dir}")
         self.header.setWordWrap(True)
         self.header.setObjectName("muted")
         root.addWidget(self.header)
@@ -82,36 +82,40 @@ class ModelsWizard(QDialog):
         buttons.addWidget(self.btn_close)
         root.addLayout(buttons)
 
-        self._states = {e.key: self._state_of(e) for e in self.entries}
+        self._states = {e["key"]: (e["state"], e["detail"])
+                        for e in self.entries}
         self._refresh_table()
 
     # ------------------------------------------------------------------
     # helpers
     # ------------------------------------------------------------------
-    def _state_of(self, entry: mm.ModelEntry) -> tuple[str, str]:
+    def _state_of(self, entry: dict) -> tuple[str, str]:
         """(state, detail) from a *size-only* check - instant, no hashing."""
-        p = mm.local_path(entry)
-        if not p.exists():
-            return ("missing", "not downloaded yet")
-        if entry.size_bytes and p.stat().st_size != entry.size_bytes:
-            return ("bad size", f"{p.stat().st_size} != {entry.size_bytes} bytes")
-        return ("present", p.name)
+        key = entry.get("key")
+        for row in self.service.model_entries():
+            if row.get("key") == key:
+                return (row.get("state", "missing"),
+                        str(row.get("detail", "")))
+        return ("missing", "not downloaded yet")
 
     def _refresh_table(self) -> None:
         self.table.setRowCount(len(self.entries))
         for i, e in enumerate(self.entries):
-            state, detail = self._states.get(e.key, ("?", ""))
+            key = e["key"]
+            state, detail = self._states.get(key, ("?", ""))
             mark = {"present": "✓", "missing": "·",
                     "bad size": "!"}.get(state, "")
             self.table.setItem(i, 0, QTableWidgetItem(f"{mark} {state}"))
-            self.table.setItem(i, 1, QTableWidgetItem(e.key))
-            self.table.setItem(i, 2, QTableWidgetItem(f"{e.size_bytes / _MB:.0f} MB"))
+            self.table.setItem(i, 1, QTableWidgetItem(key))
+            self.table.setItem(i, 2, QTableWidgetItem(
+                f"{int(e.get('size_bytes') or 0) / _MB:.0f} MB"))
             self.table.setItem(i, 3, QTableWidgetItem(detail))
-        missing = [e.key for e in self.entries if self._states[e.key][0] != "present"]
-        total = sum(e.size_bytes for e in self.entries
-                    if self._states[e.key][0] != "present")
+        missing = [e["key"] for e in self.entries
+                   if self._states[e["key"]][0] != "present"]
+        total = sum(int(e.get("size_bytes") or 0) for e in self.entries
+                    if self._states[e["key"]][0] != "present")
         self.header.setText(
-            f"Models directory: {CFG.models_dir}   ·   "
+            f"Models directory: {self.service.models_dir}   ·   "
             f"{len(self.entries) - len(missing)}/{len(self.entries)} present"
             + (f"   ·   {total / 1e9:.1f} GB to download" if missing else ""))
         self.btn_download.setEnabled(not self._busy)
@@ -128,7 +132,7 @@ class ModelsWizard(QDialog):
             self.bar.setValue(0)
 
     def _keys_in_table(self) -> dict[str, int]:
-        return {e.key: i for i, e in enumerate(self.entries)}
+        return {e["key"]: i for i, e in enumerate(self.entries)}
 
     def _apply(self, results: list[dict], what: str) -> None:
         rows = self._keys_in_table()
@@ -146,15 +150,19 @@ class ModelsWizard(QDialog):
             self.table.setItem(rows[key], 0, QTableWidgetItem(pretty))
             self.table.setItem(rows[key], 3,
                                QTableWidgetItem(r.get("detail", "")))
-        counts = mm.status_summary(results)
+        counts = self.service.summarize_model_results(results)
         self.status.setText(
             f"{what}: " + ", ".join(f"{v} {k}" for k, v in counts.items()))
         # re-check the entries this run did not report on (size only: instant);
         # reported rows keep the state the operation actually observed.
         seen = {r.get("key") for r in results if r.get("key")}
+        fresh = {row["key"]: row for row in self.service.model_entries()}
         for e in self.entries:
-            if e.key not in seen:
-                self._states[e.key] = self._state_of(e)
+            key = e["key"]
+            if key not in seen and key in fresh:
+                row = fresh[key]
+                self._states[key] = (row.get("state", "missing"),
+                                     str(row.get("detail", "")))
         self._refresh_table()
 
     # ------------------------------------------------------------------
@@ -163,14 +171,17 @@ class ModelsWizard(QDialog):
     def start_download(self) -> None:
         if self._busy:
             return
-        entries = [e for e in self.entries
-                   if self._states[e.key][0] != "present"] or \
-            mm.select(self.entries, tier=2)
+        missing = [e["key"] for e in self.entries
+                   if self._states[e["key"]][0] != "present"]
+        entries = ([e for e in self.entries if e["key"] in missing]
+                   if missing else
+                   [e for e in self.entries if int(e.get("tier") or 1) <= 2])
         self._active = entries
         self._done = {}
         self._set_busy(True, f"Downloading {len(entries)} model(s) - "
                              "resumable, SHA-256 verified…")
-        run_in_background(mm.download, entries,
+        run_in_background(self.service.download_models, missing or None,
+                          tier=2,
                           on_finished=self._on_finished,
                           on_error=self._on_error,
                           on_progress=self._on_progress)
@@ -182,7 +193,7 @@ class ModelsWizard(QDialog):
         self._done = {}
         self._set_busy(True, "Verifying SHA-256 of every file "
                              "(a few minutes for 7 GB)…")
-        run_in_background(mm.verify, self.entries, hash_files=True,
+        run_in_background(self.service.verify_models, None, hash_files=True,
                           on_finished=self._on_finished,
                           on_error=self._on_error,
                           on_progress=self._on_progress)
@@ -197,7 +208,7 @@ class ModelsWizard(QDialog):
             return
         self._active = [e for e in self.entries]
         self._set_busy(True, f"Installing {path} …")
-        run_in_background(mm.install_pack, path,
+        run_in_background(self.service.install_model_pack, path,
                           on_finished=self._on_finished,
                           on_error=self._on_error)
 
@@ -207,8 +218,10 @@ class ModelsWizard(QDialog):
         if not self._active:
             return
         self._done[key] = int(done)
-        total_bytes = sum(max(e.size_bytes, 1) for e in self._active)
-        got = sum(min(self._done.get(e.key, 0), max(e.size_bytes, 1))
+        total_bytes = sum(max(int(e.get("size_bytes") or 0), 1)
+                          for e in self._active)
+        got = sum(min(self._done.get(e["key"], 0),
+                      max(int(e.get("size_bytes") or 0), 1))
                   for e in self._active)
         self.bar.setValue(min(100, int(100 * got / total_bytes)))
         self.status.setText(f"{key}: {done / _MB:.0f} / {total / _MB:.0f} MB")

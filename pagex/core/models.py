@@ -14,6 +14,7 @@ Nothing here is imported at package import time: unit tests monkeypatch
 """
 from __future__ import annotations
 
+import atexit
 import base64
 import gc
 import logging
@@ -22,7 +23,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Iterator, Sequence
 
 import numpy as np
 import psutil
@@ -238,6 +239,26 @@ HEAVY = ModelSlot()
 _EMB = None
 _EMB_LOCK = threading.Lock()
 _EMB_PATH: Path | None = None
+
+
+def _shutdown_models() -> None:
+    """Close native Llama handles while the llama_cpp module is still alive.
+
+    Without this, a resident embedder or an uncollected model hits
+    ``Llama.__del__`` during interpreter teardown after C globals are gone,
+    printing ``TypeError: 'NoneType' object is not callable`` at exit.
+    """
+    global _EMB, _EMB_PATH
+    _EMB = None
+    _EMB_PATH = None
+    try:
+        HEAVY.release()
+    except Exception:
+        pass
+    gc.collect()
+
+
+atexit.register(_shutdown_models)
 EMB_DIM = 384
 
 
@@ -252,9 +273,10 @@ def embedder() -> object:
                 raise FileNotFoundError(
                     f"embedder not found: {path} "
                     "(run: python tools/download_models.py --only embed)")
-            _EMB = Llama(model_path=str(path), embedding=True, n_ctx=512,
+            _EMB = Llama(model_path=str(path), embedding=True,
+                         n_ctx=int(CFG.embed_ctx),
                          n_threads=CFG.effective_threads, verbose=False,
-                         n_batch=256)
+                         n_batch=int(CFG.embed_batch))
             _EMB_PATH = path
             log.info("embedder resident: %s (%.0f MB)", path.name,
                      rss_bytes() / 1e6)
@@ -320,14 +342,49 @@ def _record(result: GenResult) -> GenResult:
     return result
 
 
-def generate(prompt: str, system: str = "", max_tokens: int | None = None,
-             temperature: float = 0.2, stop: Sequence[str] | None = None) -> GenResult:
-    """Text-only completion on the heavy slot (LLM role)."""
-    m = HEAVY.acquire("llm", CFG.active_llm, n_ctx=CFG.llm_ctx)
+def _as_messages(prompt: "str | Sequence[dict]", system: str = "") -> list[dict]:
+    """Accept either an OpenAI-style message list or a plain prompt string."""
+    if isinstance(prompt, (list, tuple)):
+        msgs = [dict(m) for m in prompt]
+        if system and not any(m.get("role") == "system" for m in msgs):
+            msgs.insert(0, {"role": "system", "content": system})
+        return msgs
     msgs: list[dict] = []
     if system:
         msgs.append({"role": "system", "content": system})
-    msgs.append({"role": "user", "content": prompt})
+    msgs.append({"role": "user", "content": str(prompt)})
+    return msgs
+
+
+def generate(prompt: "str | Sequence[dict]", system: str = "",
+             max_tokens: int | None = None, temperature: float = 0.2,
+             stop: Sequence[str] | None = None,
+             on_token: Callable[[str], None] | None = None) -> GenResult:
+    """Chat completion on the heavy slot (LLM role).
+
+    ``prompt`` may be a rendered string (ingest KG extraction) or a full
+    OpenAI-style message list (RAG chat).  When ``on_token`` is supplied the
+    completion is streamed and each text piece is forwarded to the callback
+    while the final :class:`GenResult` is returned as usual.
+    """
+    if on_token is not None:
+        holder: dict[str, GenResult] = {}
+
+        def _capture(res: GenResult) -> None:
+            holder["res"] = res
+
+        for piece in stream_messages(
+                prompt, system=system, max_tokens=max_tokens,
+                temperature=temperature, stop=stop, on_result=_capture):
+            try:
+                on_token(piece)
+            except Exception:                      # pragma: no cover
+                log.debug("on_token callback raised", exc_info=True)
+        return holder.get("res") or _record(GenResult(text="", tokens=0,
+                                                      seconds=0.0,
+                                                      tok_per_s=0.0))
+    m = HEAVY.acquire("llm", CFG.active_llm, n_ctx=CFG.llm_ctx)
+    msgs = _as_messages(prompt, system)
     t0 = time.perf_counter()
     kw = dict(max_tokens=max_tokens or CFG.llm_max_tokens, temperature=temperature)
     if stop:
@@ -338,6 +395,50 @@ def generate(prompt: str, system: str = "", max_tokens: int | None = None,
     text = r["choices"][0]["message"]["content"] or ""
     return _record(GenResult(text=text, tokens=n, seconds=dt,
                              tok_per_s=n / dt if dt else 0.0))
+
+
+def stream_messages(prompt: "str | Sequence[dict]", system: str = "",
+                    max_tokens: int | None = None, temperature: float = 0.2,
+                    stop: Sequence[str] | None = None,
+                    on_result: Callable[[GenResult], None] | None = None):
+    """Yield completion text chunks as llama.cpp produces them.
+
+    Streaming keeps the UI alive during a 30-60 s CPU answer: every token
+    returns control to Python (and the Qt event loop) instead of blocking on
+    one giant C call.  ``on_result`` receives the final timing stats when the
+    stream ends.
+    """
+    m = HEAVY.acquire("llm", CFG.active_llm, n_ctx=CFG.llm_ctx)
+    msgs = _as_messages(prompt, system)
+    kw = dict(max_tokens=max_tokens or CFG.llm_max_tokens,
+              temperature=temperature, stream=True)
+    if stop:
+        kw["stop"] = list(stop)
+    t0 = time.perf_counter()
+    pieces: list[str] = []
+    token_count = 0
+    try:
+        for chunk in m.create_chat_completion(msgs, **kw):
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta") or {}
+            text = delta.get("content") or ""
+            if not text:
+                continue
+            pieces.append(text)
+            token_count += 1
+            yield text
+    finally:
+        dt = time.perf_counter() - t0
+        result = _record(GenResult(text="".join(pieces), tokens=token_count,
+                                   seconds=dt,
+                                   tok_per_s=token_count / dt if dt else 0.0))
+        if on_result is not None:
+            try:
+                on_result(result)
+            except Exception:                       # pragma: no cover
+                log.debug("on_result callback raised", exc_info=True)
 
 
 def vision_generate(image: "Path | np.ndarray", prompt: str,

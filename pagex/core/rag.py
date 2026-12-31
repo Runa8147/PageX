@@ -18,7 +18,8 @@ from dataclasses import dataclass, field
 from typing import Callable, Sequence
 
 from .config import CFG
-from .models import GenResult, embed_texts, generate
+from .models import GenResult
+from .providers import get_provider
 from .retrieve import SearchResult, search
 from .store import Citation, Store
 
@@ -32,6 +33,8 @@ Answer ONLY from the CONTEXT blocks provided. Rules:
 4. For equations, reproduce the LaTeX from the context exactly.
 5. You may use the conversation history only to resolve pronouns, never as a source of new facts."""
 
+# Legacy defaults retained for callers that import them; live values come
+# from pagex.toml ([quality] max_turns / max_history_tokens).
 MAX_TURNS = 6
 MAX_HISTORY_TOKENS = 1500
 
@@ -64,8 +67,9 @@ class RagResult:
 # context assembly
 # ---------------------------------------------------------------------------
 def format_context(citations: Sequence[Citation], store: Store | None = None,
-                   max_chars: int = 4000) -> str:
+                   max_chars: int | None = None) -> str:
     """Numbered CONTEXT blocks the prompt refers to."""
+    max_chars = max_chars if max_chars is not None else CFG.context_chars
     parts: list[str] = []
     used = 0
     for i, c in enumerate(citations, start=1):
@@ -101,9 +105,11 @@ def estimate_tokens(text: str) -> int:
     return max(1, len(text) // 4)
 
 
-def trim_history(messages: Sequence[dict], max_turns: int = MAX_TURNS,
-                 max_tokens: int = MAX_HISTORY_TOKENS) -> list[dict]:
+def trim_history(messages: Sequence[dict], max_turns: int | None = None,
+                 max_tokens: int | None = None) -> list[dict]:
     """Keep the most recent turns inside both budget (turns and tokens)."""
+    max_turns = max_turns if max_turns is not None else CFG.max_turns
+    max_tokens = max_tokens if max_tokens is not None else CFG.max_history_tokens
     kept: list[dict] = []
     tokens = 0
     for msg in reversed(list(messages)):
@@ -134,22 +140,44 @@ def history_to_messages(history: Sequence[dict],
 CITATION_RE = re.compile(r"\[doc:(.+?)\s+p\.?(\d+)\]")
 
 
+def _emit(progress: Callable[[str], None] | None, stage: str) -> None:
+    if progress is None:
+        return
+    try:
+        progress(stage)
+    except Exception:                              # pragma: no cover
+        log.debug("progress callback raised", exc_info=True)
+
+
 def answer_query(store: Store, query: str, *,
                  session_id: str | None = None,
                  doc_ids: Sequence[str] | None = None,
                  history: Sequence[dict] | None = None,
                  k: int | None = None,
                  persist: bool = True,
-                 generate_fn: Callable[..., GenResult] = generate,
-                 embedder=embed_texts) -> RagResult:
-    """retrieve -> prompt -> local LLM -> grounded answer + citations."""
+                 generate_fn: Callable[..., GenResult] | None = None,
+                 embedder=None,
+                 on_token: Callable[[str], None] | None = None,
+                 progress: Callable[[str], None] | None = None,
+                 provider=None) -> RagResult:
+    """retrieve -> prompt -> local LLM -> grounded answer + citations.
+
+    ``on_token`` streams answer text as it is generated (when the configured
+    provider supports it); ``progress`` receives coarse stage names
+    (``searching``, ``model``, ``generating``, ``done``) for the GUI status
+    animation.  Both are optional so CLI/tests stay simple.
+    """
     t0 = time.perf_counter()
     session_id = session_id or store.new_session()
+    backend = provider or get_provider()
 
     if history is None:
-        history = [m for m in store.history(session_id, limit=MAX_TURNS * 2)]
+        history = [m for m in store.history(session_id,
+                                            limit=CFG.max_turns * 2)]
 
-    result = search(store, query, k=k, doc_ids=doc_ids, embedder=embedder)
+    _emit(progress, "searching")
+    result = search(store, query, k=k, doc_ids=doc_ids,
+                    embedder=embedder or backend.embed)
     citations = result.top(k or CFG.top_k)
 
     messages = history_to_messages(history)
@@ -158,12 +186,21 @@ def answer_query(store: Store, query: str, *,
     answer = ""
     gen: GenResult | None = None
     if citations:
-        try:
-            gen = _chat(messages, generate_fn)
-            answer = gen.text.strip()
-        except Exception as exc:
-            log.error("generation failed: %s", exc)
-            answer = f"(model error: {exc})"
+        _emit(progress, "model")
+        if on_token is not None and generate_fn is None:
+            answer, gen = _stream_answer(messages, backend, on_token, progress)
+        else:
+            try:
+                gen = _chat(messages, generate_fn or backend.generate)
+                answer = gen.text.strip()
+                if on_token is not None and answer:
+                    try:
+                        on_token(answer)
+                    except Exception:              # pragma: no cover
+                        log.debug("on_token callback raised", exc_info=True)
+            except Exception as exc:
+                log.error("generation failed: %s", exc)
+                answer = f"(model error: {exc})"
     else:
         answer = "Not found in the indexed documents."
 
@@ -179,7 +216,41 @@ def answer_query(store: Store, query: str, *,
                            session_id=session_id, grounded=grounded, gen=gen,
                            search=result, history_turns=len(history))
     result_obj.seconds = time.perf_counter() - t0
+    _emit(progress, "done")
     return result_obj
+
+
+def _stream_answer(messages: list[dict], backend,
+                   on_token: Callable[[str], None],
+                   progress: Callable[[str], None] | None
+                   ) -> tuple[str, GenResult | None]:
+    """Consume a provider stream, forwarding tokens to the UI callback."""
+    holder: dict[str, GenResult] = {}
+
+    def _done(res: GenResult) -> None:
+        holder["gen"] = res
+
+    pieces: list[str] = []
+    started = False
+    try:
+        stream = backend.stream(messages, on_result=_done)
+        for piece in stream:
+            if not piece:
+                continue
+            if not started:
+                started = True
+                _emit(progress, "generating")
+            pieces.append(piece)
+            try:
+                on_token(piece)
+            except Exception:                      # pragma: no cover
+                log.debug("token callback raised", exc_info=True)
+    except Exception as exc:
+        log.error("streaming generation failed: %s", exc)
+        if not pieces:
+            return f"(model error: {exc})", holder.get("gen")
+    answer = "".join(pieces).strip()
+    return answer, holder.get("gen")
 
 
 def _chat(messages: list[dict], generate_fn) -> GenResult:
@@ -216,7 +287,7 @@ def _is_grounded(answer: str, citations: Sequence[Citation]) -> bool:
 # streaming-ish helper for the CLI / GUI (simple loop)
 # ---------------------------------------------------------------------------
 def chat(store: Store, session_id: str | None = None, *, k: int | None = None,
-         generate_fn=generate, embedder=embed_texts) -> tuple[str, list[RagResult]]:
+         generate_fn=None, embedder=None) -> tuple[str, list[RagResult]]:
     """Interactive REPL used by ``cli.py chat``; returns (session_id, results)."""
     session_id = session_id or store.new_session()
     results: list[RagResult] = []

@@ -363,10 +363,11 @@ def ingest(path: str | Path, *, title: str | None = None,
     The document is marked ``ready`` after pass 1 (and ``enriching`` while
     pass 2 runs), so search/chat never wait for the knowledge graph.
     """
-    from .models import embed_texts, generate, vision_generate
-    vision_fn = vision_fn or vision_generate
-    generate_fn = generate_fn or generate
-    embed_fn = embed_fn or embed_texts
+    from .providers import get_provider
+    provider = get_provider()
+    vision_fn = vision_fn or provider.vision
+    generate_fn = generate_fn or provider.generate
+    embed_fn = embed_fn or provider.embed
 
     t0 = time.perf_counter()
     path = Path(path).resolve()
@@ -570,8 +571,8 @@ def convert_to_latex(path: str | Path, *, title: str | None = None,
     Used by ``cli.py convert-notes`` and by the demo runbook's pre-generated
     artifacts fallback.
     """
-    from .models import vision_generate
-    vision_fn = vision_fn or vision_generate
+    from .providers import get_provider
+    vision_fn = vision_fn or get_provider().vision
     path = Path(path)
     out_dir = Path(out_dir or path.parent)
     base = base_name or (path.stem + "_pagex")
@@ -653,7 +654,8 @@ def save_block_edit(store: Store, block_id: str, *,
         try:
             fn = embed_fn
             if fn is None:
-                from .models import embed_texts as fn        # noqa: N810
+                from .providers import get_provider
+                fn = get_provider().embed
             vec = fn([content])[0]
             dim = len(vec)
         except Exception as exc:                       # embedder offline

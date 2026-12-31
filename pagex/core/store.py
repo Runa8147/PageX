@@ -493,6 +493,20 @@ class Store:
              json.dumps([c.to_dict() for c in citations]) if citations else None))
         self.conn.commit()
 
+    def list_sessions(self, limit: int = 20) -> list[dict]:
+        """Recent conversations with a preview of the first user message."""
+        rows = self.conn.execute(
+            """SELECT s.session_id, s.created_at,
+                      (SELECT content FROM chat_messages m
+                        WHERE m.session_id=s.session_id AND m.role='user'
+                        ORDER BY m.msg_id LIMIT 1) AS title,
+                      (SELECT COUNT(*) FROM chat_messages m
+                        WHERE m.session_id=s.session_id) AS n_messages
+               FROM chat_sessions s
+               ORDER BY s.created_at DESC, s.rowid DESC LIMIT ?""",
+            (int(limit),)).fetchall()
+        return [dict(r) for r in rows]
+
     def history(self, session_id: str, limit: int = 20) -> list[dict]:
         rows = self.conn.execute(
             "SELECT role,content,citations,created_at FROM chat_messages "

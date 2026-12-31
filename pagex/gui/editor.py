@@ -1,8 +1,10 @@
-"""WP9 - block editor: correct the VLM's transcription, keep the SSOT true.
+"""Block editor: correct the VLM's transcription, keep the SSOT true.
 
 Editing a block writes the ``blocks`` row, refreshes the affected chunks
 (re-embed included) and lets the window regenerate the annotated LaTeX -
-the same derivation order as the ingest pipeline.
+the same derivation order as the ingest pipeline.  Data access goes through
+:class:`pagex.services.reader.ReaderService`; saving is routed through a
+worker by ``MainWindow`` so re-embedding never blocks the UI thread.
 """
 from __future__ import annotations
 
@@ -13,8 +15,7 @@ from PyQt6.QtWidgets import (QComboBox, QFormLayout, QHBoxLayout, QLabel,
                              QListWidget, QListWidgetItem, QPlainTextEdit,
                              QPushButton, QSplitter, QVBoxLayout, QWidget)
 
-from ..core.blocks import BLOCK_KINDS
-from ..core.pipeline import save_block_edit
+from ..services.reader import ReaderService
 
 log = logging.getLogger(__name__)
 
@@ -26,9 +27,11 @@ class BlockEditor(QWidget):
     blockSelected = pyqtSignal(str)                # block_id -> viewer highlight
     saveRequested = pyqtSignal(dict)               # route through a worker
 
-    def __init__(self, store, parent=None, *, compact: bool = False):
+    def __init__(self, store, parent=None, *, compact: bool = False,
+                 service=None):
         super().__init__(parent)
         self.store = store
+        self.service = service or ReaderService(store)
         self.compact = compact
         self._blocks: list[dict] = []
         self._current: dict | None = None
@@ -38,6 +41,7 @@ class BlockEditor(QWidget):
     def _build(self) -> None:
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(8)
 
         split = QSplitter(Qt.Orientation.Vertical if self.compact
                           else Qt.Orientation.Horizontal)
@@ -45,8 +49,11 @@ class BlockEditor(QWidget):
         left = QWidget()
         ll = QVBoxLayout(left)
         ll.setContentsMargins(0, 0, 0, 0)
-        ll.addWidget(QLabel("Blocks" if self.compact
-                            else "Blocks on this page"))
+        ll.setSpacing(4)
+        blocks_head = QLabel("Blocks" if self.compact
+                             else "Blocks on this page")
+        blocks_head.setObjectName("sectionTitle")
+        ll.addWidget(blocks_head)
         self.listw = QListWidget()
         self.listw.currentRowChanged.connect(self._on_row)
         ll.addWidget(self.listw, 1)
@@ -55,6 +62,7 @@ class BlockEditor(QWidget):
         right = QWidget()
         rl = QVBoxLayout(right)
         rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(5)
 
         form = QFormLayout()
         form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
@@ -62,7 +70,11 @@ class BlockEditor(QWidget):
         self.id_label.setObjectName("muted")
         self.id_label.setWordWrap(True)
         self.kind_box = QComboBox()
-        self.kind_box.addItems(list(BLOCK_KINDS))
+        kinds = (self.service.block_kinds()
+                 if hasattr(self.service, "block_kinds")
+                 else ("heading", "paragraph", "math", "table", "diagram",
+                       "caption", "note"))
+        self.kind_box.addItems(list(kinds))
         self.bbox_label = QLabel("-")
         self.bbox_label.setObjectName("muted")
         form.addRow("block", self.id_label)
@@ -70,14 +82,18 @@ class BlockEditor(QWidget):
         form.addRow("bbox", self.bbox_label)
         rl.addLayout(form)
 
-        rl.addWidget(QLabel("Text" if self.compact
-                            else "Text (plain / transcription)"))
+        text_head = QLabel("Text" if self.compact
+                           else "Text (plain / transcription)")
+        text_head.setObjectName("sectionTitle")
+        rl.addWidget(text_head)
         self.text_edit = QPlainTextEdit()
         self.text_edit.setPlaceholderText("faithful transcription of the block")
         rl.addWidget(self.text_edit, 3)
 
-        rl.addWidget(QLabel("LaTeX" if self.compact
-                            else "LaTeX (math / table / diagram body)"))
+        latex_head = QLabel("LaTeX" if self.compact
+                            else "LaTeX (math / table / diagram body)")
+        latex_head.setObjectName("sectionTitle")
+        rl.addWidget(latex_head)
         self.latex_edit = QPlainTextEdit()
         self.latex_edit.setPlaceholderText(r"e.g. \tau = I\alpha")
         rl.addWidget(self.latex_edit, 2)
@@ -107,7 +123,7 @@ class BlockEditor(QWidget):
 
     # -- data ------------------------------------------------------------
     def set_page(self, page_id: str | None) -> None:
-        self._blocks = self.store.get_blocks(page_id=page_id) if page_id else []
+        self._blocks = (self.service.blocks(page_id=page_id) if page_id else [])
         self.listw.clear()
         for b in self._blocks:
             head = str(b.get("text") or b.get("latex") or "").strip()
@@ -149,11 +165,7 @@ class BlockEditor(QWidget):
         self.status.setText("")
 
     def _save(self) -> None:
-        """Runs on the GUI thread - save_block_edit is DB + embedder work.
-
-        The window routes this through a worker; when used standalone (tests)
-        it executes inline.  ``saveAsync`` is wired by MainWindow.
-        """
+        self.status.setText("Saving block…")
         self.saveRequested.emit(self._collect())
 
     def _collect(self) -> dict:
@@ -166,9 +178,9 @@ class BlockEditor(QWidget):
     def apply_result(self, payload: dict) -> None:
         """Called by the window after the worker persists the edit."""
         bid = payload.get("block_id", "")
-        self.status.setText(f"saved · {payload.get('chunks_refreshed', 0)} chunk(s) re-embedded")
-        # refresh local copy from the store (source of truth)
-        rows = self.store.blocks_by_ids([bid])
+        self.status.setText(
+            f"✓ saved · {payload.get('chunks_refreshed', 0)} chunk(s) re-embedded")
+        rows = self.service.blocks_by_ids([bid])
         if bid in rows:
             for i, b in enumerate(self._blocks):
                 if b.get("block_id") == bid:
@@ -179,8 +191,6 @@ class BlockEditor(QWidget):
     def do_save_sync(self) -> dict:
         """Blocking save (tests / CLI harness)."""
         payload = self._collect()
-        result = save_block_edit(self.store, payload["block_id"],
-                                 text=payload["text"], latex=payload["latex"],
-                                 kind=payload["kind"])
+        result = self.service.save_block(payload)
         self.apply_result(result)
         return result

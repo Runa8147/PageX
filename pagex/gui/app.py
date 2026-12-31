@@ -20,7 +20,7 @@ def make_app(argv: list[str] | None = None, theme: str | None = None) -> QApplic
     app = QApplication(argv if argv is not None else sys.argv)
     app.setApplicationName("PageX")
     app.setOrganizationName("PageX")
-    wanted = (theme or os.environ.get("PAGEX_THEME") or saved_theme("dark"))
+    wanted = (theme or os.environ.get("PAGEX_THEME") or saved_theme("light"))
     apply_theme(app, wanted)
     return app
 
@@ -36,14 +36,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv if argv is not None else sys.argv[1:])
 
-    from ..core.config import setup_logging
-    setup_logging(level=20 if args.verbose else 30)
+    from ..services.runtime import configure_logging, open_store
+    configure_logging(level=20 if args.verbose else 30)
 
     app = make_app([], theme=args.theme)
     try:
-        from ..core.store import Store
         from .main_window import MainWindow
-        store = Store(args.db) if args.db else Store()
+        store = open_store(args.db)
         window = MainWindow(store)
     except Exception as exc:                       # model/db problems
         log.exception("startup failed")
@@ -51,12 +50,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     window.show()
     if args.ingest:
-        from ..core.watch import scan
         from pathlib import Path
-        files: list[Path] = []
+        from ..services.library import LibraryService
+        service = LibraryService(store)
+        files = []
         for entry in args.ingest:
             p = Path(entry)
-            files.extend(scan(p) if p.is_dir() else [p])
+            files.extend(service.scan_folder(p) if p.is_dir() else [p])
         if files:
             window.ingest_paths(files)
     return app.exec()
